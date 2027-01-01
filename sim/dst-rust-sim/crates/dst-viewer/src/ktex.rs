@@ -4,6 +4,8 @@
 //! Strictly writes extracted PNGs and `manifest.json` ONLY to the operator-specified output
 //! directory (typically gitignored `.local/textures/`). Zero Klei assets are ever shipped here.
 
+mod stills;
+
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{BufWriter, Cursor, Read, Write};
@@ -903,11 +905,13 @@ pub struct AssetManifest {
     pub minimap: BTreeMap<String, String>,
     #[serde(default)]
     pub inventory: BTreeMap<String, String>,
+    #[serde(default)]
+    pub objects: BTreeMap<String, String>,
 }
 
 impl AssetManifest {
     pub fn has_assets(&self) -> bool {
-        [&self.tiles, &self.entities, &self.minimap, &self.inventory]
+        [&self.tiles, &self.entities, &self.minimap, &self.inventory, &self.objects]
             .iter()
             .any(|m| !m.is_empty())
     }
@@ -1168,7 +1172,7 @@ fn extract_dst_assets_with_limits(
     mut budget: ExtractionBudget,
 ) -> Result<AssetManifest, KtexError> {
     let data_dir = resolve_dst_data_dir(dst_dir);
-    if !["levels/tiles", "levels/textures", "minimap", "images"]
+    if !["levels/tiles", "levels/textures", "minimap", "images", "anim"]
         .iter()
         .any(|d| data_dir.join(d).is_dir())
         && !data_dir.join("databundles/images.zip").is_file()
@@ -1179,7 +1183,7 @@ fn extract_dst_assets_with_limits(
     }
     let mut manifest = AssetManifest::default();
     output_dir(out_dir)?;
-    for name in ["tiles", "minimap", "inventory", "entities", "manifest.json"] {
+    for name in ["tiles", "minimap", "inventory", "entities", "objects", "manifest.json"] {
         reject_link(&out_dir.join(name))?;
     }
 
@@ -1318,6 +1322,7 @@ fn extract_dst_assets_with_limits(
         &mut budget,
     )?);
 
+    manifest.objects = stills::extract(&data_dir, out_dir, &mut budget)?;
     manifest.available = manifest.has_assets();
     if !manifest.available {
         return Err(KtexError::Malformed("no DST assets extracted".into()));

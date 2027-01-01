@@ -108,11 +108,12 @@ fn main() -> ExitCode {
         Command::ExtractAssets { dst_dir, out } => match extract_dst_assets(&dst_dir, &out) {
             Ok(manifest) => {
                 eprintln!(
-                    "extracted {} tiles, {} entity icons, {} minimap icons, {} inventory icons -> {}",
+                    "extracted {} tiles, {} entity icons, {} minimap icons, {} inventory icons, {} object poses -> {}",
                     manifest.tiles.len(),
                     manifest.entities.len(),
                     manifest.minimap.len(),
                     manifest.inventory.len(),
+                    manifest.objects.len(),
                     out.display()
                 );
                 ExitCode::SUCCESS

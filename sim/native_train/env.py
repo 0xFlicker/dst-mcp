@@ -186,6 +186,21 @@ def scenarios_for_shard(shard: str) -> tuple[ScenarioSpec, ...]:
     return tuple(s for s in SCENARIOS if shard in ("all", s.shard))
 
 
+def check_guardian_bank(path: Path, split: str) -> None:
+    """Keep the dedicated worldgen training and validation pools separate."""
+    path = path.expanduser()
+    if path.stem == "test" or path.resolve().stem == "test":
+        raise ValueError("locked test bank cannot be used for Guardian trials")
+    try:
+        bank = json.loads(path.read_bytes())
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ValueError(f"expected a map_model.guardian_arenas JSON bank at {path}") from exc
+    if (not isinstance(bank, dict) or bank.get("schema") != "dst_guardian_rooms_v2"
+            or bank.get("split") != split or not isinstance(bank.get("rooms"), list)
+            or not bank["rooms"]):
+        raise ValueError(f"expected a nonempty Guardian {split} bank at {path}")
+
+
 def _resolve_pool_spec(scenario: int | ScenarioSpec, real_lua: bool,
                        options: Mapping[str, Any] | None, num_envs: int | None = None) -> ScenarioSpec:
     base = scenario if isinstance(scenario, ScenarioSpec) else SCENARIOS[scenario]

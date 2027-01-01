@@ -16,7 +16,7 @@ import torch
 from . import IDS, INV_END, MASKS, OBS, PRIV_OBS, SELF_END
 from .behavior_runner import VerbCensus, build_report, format_behavior_runner_report
 from .env import (SURVIVAL_SCENARIOS, DstNativePool, MultiScenarioPool, PoolConfig, ScenarioSpec,
-                  _pack_real_lua_configs, scenario_shard, scenarios_for_shard, stage_scenarios,
+                  _pack_real_lua_configs, check_guardian_bank, scenario_shard, scenarios_for_shard, stage_scenarios,
                   validate_actions, validate_masks)
 from .model import configure_torch_fast, klei_hash, load_checkpoint, make_autocast, resolve_device
 from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
@@ -205,6 +205,10 @@ def scenario_configs(shard, size, seed, real_lua, options, *, training):
     if workers is not None and (type(workers) is not int or workers < 1):
         raise ValueError("num_workers must be a positive integer")
     mix = opts.get("scenario_mix") if real_lua else None
+    if mix and "ancient_guardian" in mix and opts.get("arena_bank_path"):
+        if set(mix) != {"ancient_guardian"}:
+            raise ValueError("ancient_guardian requires a separate worldgen arena pool")
+        check_guardian_bank(Path(opts["arena_bank_path"]), "train" if training else "val")
     weights = None
     if real_lua and (mix or opts.get("shard")):
         names = Counter(mix or []) if training else dict.fromkeys(mix or [])

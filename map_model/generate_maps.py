@@ -28,8 +28,9 @@ import sys
 import tempfile
 import threading
 import time
+from functools import partial
 from pathlib import Path
-from typing import Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterator, List, Optional, Sequence, Tuple
 
 from ._lifecycle import (
     arm_parent_exit_watchdog,
@@ -113,8 +114,10 @@ def generate_one_map(
     shard: str,
     port: int,
     timeout_sec: float = 90.0,
+    *,
+    on_save: Optional[Callable[[Path], str]] = None,
 ) -> Tuple[bool, float, str]:
-    """Generate a single DST map in an isolated temp dir, parse to `.npz`, and clean up."""
+    """Consume one offline save before cleanup. The default consumer writes an NPZ."""
     if is_shutting_down():
         return False, 0.0, "shutdown requested"
     spec = get_shard_spec(shard)
@@ -207,6 +210,10 @@ def generate_one_map(
         if saved_file is None:
             return False, time.monotonic() - t0, "worldgen did not produce a save file"
 
+        if on_save is not None:
+            info = on_save(saved_file)
+            return True, time.monotonic() - t0, info
+
         parsed = parse_save_file(saved_file, shard=spec.shard)
         if is_shutting_down():
             return False, time.monotonic() - t0, "shutdown requested"
@@ -274,15 +281,23 @@ def generate_shard(
     shard: str,
     count: int,
     workers: int,
+    *,
+    on_save: Optional[Callable[[Path], str]] = None,
 ) -> int:
     ensure_win32_process_job()
     shard_dir = dataset_dir / shard
-    shard_dir.mkdir(parents=True, exist_ok=True)
-    todo = [
-        idx
-        for idx in range(count)
-        if not is_valid_map_file(shard_dir / f"map_{idx:05d}.npz", shard)
-    ]
+    if on_save is None:
+        shard_dir.mkdir(parents=True, exist_ok=True)
+        todo = [
+            idx
+            for idx in range(count)
+            if not is_valid_map_file(shard_dir / f"map_{idx:05d}.npz", shard)
+        ]
+        generate = generate_one_map
+    else:
+        # Cached NPZs have already discarded the original entity positions.
+        todo = list(range(count))
+        generate = partial(generate_one_map, on_save=on_save)
     already = count - len(todo)
     if not todo:
         print(f"[{shard}] All {count} valid maps already exist in {shard_dir}.")
@@ -312,12 +327,14 @@ def generate_shard(
             out_path = shard_dir / f"map_{idx:05d}.npz"
             dt = 0.0
             info = ""
-            for _ in range(3):
+            for attempt in range(3):
                 if is_shutting_down():
                     return idx, False, dt, "shutdown requested"
-                ok, dt, info = generate_one_map(dst_bin, out_path, dataset_dir, shard, port)
+                ok, dt, info = generate(dst_bin, out_path, dataset_dir, shard, port)
                 if ok:
                     return idx, True, dt, info
+                if attempt < 2:
+                    print(f"[{shard}] retrying map_{idx:05d}: {info}", file=sys.stderr)
             return idx, False, dt, info
         finally:
             slot_pool.put(slot)

@@ -335,8 +335,10 @@ impl HostState {
         if has_creep {
             self.creep.set_circle_position(guid, pos.x, pos.z);
         }
-        if sync_physics {
-            if let Some(bh) = physics_body {
+        if let Some(bh) = physics_body {
+            // Inactive attached bodies follow their parent. Keep their physics
+            // positions current so readback cannot undo a carried item's movement.
+            if sync_physics || (depth > 0 && !self.physics.is_active(bh)) {
                 self.physics.teleport(bh, pos);
             }
         }

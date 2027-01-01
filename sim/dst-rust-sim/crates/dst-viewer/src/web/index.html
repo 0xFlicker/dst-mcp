@@ -169,6 +169,10 @@
   .tag-pill.hostile { color: #ff8e8e; border-color: #6b2929; }
   .tag-pill.eval { color: #ffd77a; border-color: #826222; background: #2b200c; }
   .tag-pill.equip { color: #a8dcff; border-color: #2b506e; }
+  /* One pill line including its vertical padding and borders, even at rest. */
+  #status { font: 9.5px/1.38 ui-monospace, monospace; min-block-size: calc(1lh + 4px); }
+  #status.compact { gap: 1px; }
+  #status.compact .tag-pill { padding-inline: 1px; }
 
   .event-list {
     max-height: 150px; overflow-y: auto; display: flex; flex-direction: column; gap: 2px;
@@ -248,6 +252,8 @@
     <label class="toggle"><input type="checkbox" id="optRoads" checked>Roads</label>
     <label class="toggle"><input type="checkbox" id="optCapsules">Capsules</label>
     <label class="toggle"><input type="checkbox" id="optSlots">Slots</label>
+    <label class="toggle"><input type="checkbox" id="optNames">Names</label>
+    <label class="toggle"><input type="checkbox" id="optStatus">Status</label>
     <label class="toggle"><input type="checkbox" id="optRays">Rays</label>
     <label class="toggle"><input type="checkbox" id="optLights" checked>Lights</label>
     <label class="toggle"><input type="checkbox" id="optCreep" checked>Creep</label>
@@ -429,7 +435,7 @@
     meta: null,
     terrain: null,
     events: [],
-    manifest: { available: false, tiles: {}, entities: {}, minimap: {}, inventory: {} },
+    manifest: { available: false, tiles: {}, entities: {}, minimap: {}, inventory: {}, objects: {} },
     sprites: new Map(),
     frameCache: new Map(),
     frameSpans: [],
@@ -476,7 +482,7 @@
   const markerCanvas = $('markerCanvas');
   const ctxMark = markerCanvas.getContext('2d');
 
-  const hashToIcon = new Map();
+  const hashToPrefab = new Map();
   function kleiHash(name) {
     let hash = 0;
     for (const byte of new TextEncoder().encode(name)) {
@@ -507,7 +513,7 @@
       state.playing = false;
       cancelBatchFetch();
       state.frameSpans = [];
-      for (const cache of [decisionSlots, hashToIcon, state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
+      for (const cache of [decisionSlots, hashToPrefab, state.frameCache, state.fogCache, state.overlayCache, state.inflight, state.sprites, ground, groundLoads]) {
         cache.clear();
       }
       location.reload();
@@ -967,6 +973,13 @@
 
   function roleColor(prefab, flags) {
     if (prefab === 'wilson' || prefab === 'player') return '#e8c468';
+    if (prefab.startsWith('flower_cave')) return prefab.endsWith('_withered') ? '#c69965' : '#d9ff8c';
+    if (prefab.startsWith('mushtree_')) return prefab === 'mushtree_medium' ? '#ed8779' : prefab === 'mushtree_small' ? '#8bd492' : '#91b9ff';
+    if (prefab.startsWith('brokenwall_') || prefab === 'ruins_cavein_obstacle') return '#c4ad94';
+    if (prefab.startsWith('wall_')) return '#eac178';
+    if (prefab === 'pillar_ruins') return '#cfb3d9';
+    if (prefab === 'spiderhole_rock') return '#8d99ae';
+    if (prefab === 'teamleader' || prefab.endsWith('herd') || prefab.endsWith('_spawner')) return '#b7c4cd';
     if (prefab.includes('minotaur') || prefab.includes('deerclops') || prefab.includes('bearger')) return '#ff595e';
     if (prefab.includes('bishop') || prefab.includes('rook') || prefab.includes('knight')) return '#c77dff';
     if (prefab.includes('shadow') || prefab.includes('nightmare')) return '#9d4edd';
@@ -980,72 +993,135 @@
     return '#6ec1e4';
   }
 
-  const SPRITE_ALIASES = {
-    player: ['avatar_wilson'],
-    crawlingnightmare: ['crawlinghorror'],
-    nightmarebeak: ['terrorbeak'],
-    dropperweb: ['spiderden'],
-    ancient_guardian: ['minotaur'],
-    evergreen_short: ['evergreen'],
-    evergreen_normal: ['evergreen'],
-    evergreen_tall: ['evergreen'],
-    evergreen_sparse: ['evergreen'],
-    deciduoustree_short: ['deciduoustree'],
-    deciduoustree_normal: ['deciduoustree'],
-    deciduoustree_tall: ['deciduoustree'],
-    spiderden_2: ['spiderden'],
-    spiderden_3: ['spiderden'],
-    berrybush2: ['berrybush'],
-    berrybush_juicy: ['berrybush_juicy', 'berrybush'],
-    pigtorch: ['pighouse', 'torch'],
-    rock_flintless: ['rock1', 'rocks'],
-    rock_moon: ['rock1', 'rocks'],
-    rock2: ['rock1', 'rocks'],
-    pillar_ruins: ['ruins_statue_mage', 'basalt'],
-    pillar_cave: ['stalagmite', 'basalt'],
-    pillar_cave_rock: ['stalagmite', 'basalt'],
-    flower_cave_double: ['flower_cave'],
-    flower_cave_triple: ['flower_cave'],
-    mushtree_tall: ['mushroom_tree', 'mushtree_tall'],
-    mushtree_medium: ['mushroom_tree_med', 'mushroom_tree', 'mushtree_medium'],
-    mushtree_small: ['mushroom_tree_small', 'mushroom_tree', 'mushtree_small'],
+  // Map names differ from prefab names. Keep these aliases specific to the
+  // minimap so, for example, a boulder can never turn into a stack of loot.
+  const mapNames = {
+    mushtree_tall: 'mushroom_tree', mushtree_medium: 'mushroom_tree_med',
+    mushtree_small: 'mushroom_tree_small', mushtree_tall_webbed: 'mushroom_tree_webbed',
+    mushtree_stump: 'mushroom_tree_stump',
+    flower_cave: 'bulb_plant', flower_cave_double: 'bulb_plant', flower_cave_triple: 'bulb_plant',
+    flower_cave_withered: 'bulb_plant_withered', flower_cave_double_withered: 'bulb_plant_withered',
+    flower_cave_triple_withered: 'bulb_plant_withered',
+    dropperweb: 'whitespider_den', spiderhole: 'cavespider_den',
+    moonspiderden: 'spidermoonden', slurtlehole: 'slurtle_den', rabbithouse: 'rabbit_house',
+    rock1: 'rock', rock2: 'rock_gold', rock_flintless_low: 'rock_flintless', rock_flintless_med: 'rock_flintless',
+    rock_petrified_tree: 'petrified_tree', rock_ice: 'iceboulder',
+    evergreen_sparse: 'evergreen_lumpy', evergreen_sparse_stump: 'evergreen_stump', evergreen_sparse_burnt: 'evergreen_burnt',
+    deciduoustree: 'tree_leaf', deciduoustree_burnt: 'tree_leaf_burnt', deciduoustree_stump: 'tree_leaf_stump',
+    twiggytree: 'twiggy', twiggytree_burnt: 'twiggy_burnt', twiggytree_stump: 'twiggy_stump',
+    watertree_pillar: 'oceantree_pillar', archive_pillar: 'pillar_archive',
+    ruins_statue_head: 'statue_ruins', ruins_statue_head_nogem: 'statue_ruins',
+    ruins_statue_mage: 'statue_ruins', ruins_statue_mage_nogem: 'statue_ruins',
+    ancient_altar: 'tab_crafting_table', ancient_altar_broken: 'tab_crafting_table',
+    cave_entrance: 'cave_closed', cave_entrance_open: 'cave_open', cave_entrance_opened: 'cave_open',
+    cave_entrance_ruins: 'cave_closed', cave_exit: 'cave_open2',
+    gravestone: 'gravestones', resurrectionstone: 'resurrection_stone', walrus_camp: 'igloo',
+    hermithouse_construction1: 'hermitcrab_home', hermithouse: 'hermitcrab_home2',
+    monkeyqueen: 'monkey_queen', oasislake: 'oasis', multiplayer_portal: 'portal_dst', trap: 'rabbittrap',
+  };
+  const sizedTrees = ['evergreen', 'evergreen_sparse', 'deciduoustree', 'twiggytree'];
+  for (const tree of sizedTrees) {
+    for (const size of ['short', 'normal', 'tall']) mapNames[tree + '_' + size] = mapNames[tree] || tree;
+  }
+  for (const tree of ['mushtree_tall', 'mushtree_medium', 'mushtree_small', 'mushtree_moon']) {
+    mapNames[tree + '_stump'] = 'mushroom_tree_stump';
+  }
+  for (const relic of ['plate', 'bowl', 'chair', 'chipbowl', 'vase', 'table', 'rubble_table', 'rubble_chair', 'rubble_vase']) {
+    mapNames['ruins_' + relic] = 'relic';
+  }
+
+  // Only share cutouts for the same object or the same visual build.
+  const sharedArt = {
+    lantern_lit: 'lantern', ancient_guardian: 'minotaur', crawlingnightmare: 'crawlinghorror', nightmarebeak: 'terrorbeak',
+    bigshadowtentacle: 'shadowtentacle', flower_cave_double: 'flower_cave', flower_cave_triple: 'flower_cave',
+    flower_cave_double_withered: 'flower_cave_withered', flower_cave_triple_withered: 'flower_cave_withered',
+    rock_flintless_low: 'rock_flintless', rock_flintless_med: 'rock_flintless',
+    spiderden_1: 'spiderden', spiderden_2: 'spiderden', spiderden_3: 'spiderden',
+    nightmarefissure: 'fissure', cavelight_small: 'cavelight', cavelight_tiny: 'cavelight',
+    spider_spit: 'spider_web_spit',
   };
 
-  function resolveSpritePath(prefab, isGhost = false) {
-    if (!state.manifest.available || !prefab) return null;
-    const entities = state.manifest.entities || {};
-    const minimap = state.manifest.minimap || {};
-    const inventory = state.manifest.inventory || {};
-    if (prefab === 'wilson' || prefab === 'player') {
-      const avatarKey = isGhost ? 'avatar_ghost_wilson' : 'avatar_wilson';
-      if (entities[avatarKey]) return entities[avatarKey];
-      if (entities.avatar_wilson) return entities.avatar_wilson;
+  function spriteVariant(prefab, anim, tags) {
+    // Replays often contain the canonical prefab after spawning a variant.
+    if (prefab === 'pigman') {
+      if (anim.startsWith('halloween_')) return 'frankenpig';
+      if (anim.startsWith('were_') || tags?.includes('werepig')) return 'werepig';
     }
-    const candidates = [prefab];
-    if (SPRITE_ALIASES[prefab]) candidates.push(...SPRITE_ALIASES[prefab]);
-    const stripped = prefab.replace(/_(tall|normal|short|burnt|stump|full|med|low|2|3)$/, '');
-    if (stripped && stripped !== prefab) candidates.push(stripped);
-    // Prefer native transparent cutouts (minimap -> inventory) before scrapbook entity sprites.
-    for (const key of candidates) {
-      const rel = minimap[key] || inventory[key] || entities[key];
-      if (rel) return rel;
+    if (prefab === 'bunnyman' && anim.startsWith('beard_')) return 'bunnyman_beardlord';
+    if (prefab === 'monkey' && tags?.includes('nightmare')) return 'monkey_nightmare';
+    if (prefab === 'lightninggoat' && tags?.includes('charged')) return 'lightninggoat_charged';
+    if (prefab === 'ruins_cavein_obstacle_rubble_fx' && anim === 'break_big') return prefab + '_big';
+    if (prefab === 'spiderden') {
+      if (anim.includes('bedazzled')) return 'spiderden_bedazzled';
+      if (anim.startsWith('cocoon_small')) return 'spiderden_1';
+      if (anim.startsWith('cocoon_medium')) return 'spiderden_2';
+      if (anim.startsWith('cocoon_large')) return 'spiderden_3';
     }
+    if (prefab.startsWith('mushtree_') && anim === 'idle_stump') return 'mushtree_stump';
+    if (sizedTrees.includes(prefab) || prefab === 'livingtree' || prefab === 'cave_banana_tree') {
+      if (anim === 'stump' || anim.startsWith('stump_') || anim.startsWith('burnt_stump')) return prefab + '_stump';
+      if (anim === 'burnt' || anim.startsWith('burnt_') || anim.startsWith('idle_chop_burnt_')) return prefab + '_burnt';
+    }
+    if (prefab.startsWith('flower_cave') && anim === 'withered') return 'flower_cave_withered';
+    if (prefab === 'cave_entrance' && anim === 'open') return 'cave_entrance_open';
+    if (prefab === 'lantern' && anim === 'idle_on') return 'lantern_lit';
+    if (prefab === 'wall_ruins' || prefab === 'wall_ruins_2') {
+      if (anim === 'broken') return 'broken' + prefab;
+      const pose = anim.split('_', 1)[0];
+      if (['threequarter', 'half', 'onequarter'].includes(pose)) return prefab + '_' + pose;
+    }
+    if ((prefab === 'fissure' || prefab === 'fissure_lower') && anim.startsWith('idle_open')) return prefab + '_open';
     return null;
   }
 
-  function getSprite(prefab, isGhost = false) {
-    if (!state.manifest.available) return null;
-    const cacheKeyName = isGhost ? `${prefab}#ghost` : prefab;
-    if (state.sprites.has(cacheKeyName)) return state.sprites.get(cacheKeyName);
-    const rel = resolveSpritePath(prefab, isGhost);
-    if (!rel) {
-      state.sprites.set(cacheKeyName, null);
-      return null;
+  function iconAt(atlas, key) {
+    if (typeof key !== 'string' || !key || !atlas || !Object.hasOwn(atlas, key)) return null;
+    const path = atlas[key];
+    return typeof path === 'string' && state.sprites.get(path) !== null ? path : null;
+  }
+
+  function resolveSpritePath(prefab, isGhost = false, anim = '') {
+    const { available, minimap, inventory, entities, objects } = state.manifest;
+    if (!available || !prefab || prefab === 'unknown') return null;
+    if (prefab === 'player') prefab = 'wilson';
+    if (isGhost) return iconAt(entities, 'avatar_ghost_' + prefab);
+    if (prefab === 'warningshadow') return iconAt(minimap, prefab);
+    if (prefab === 'wilson') {
+      return iconAt(entities, 'avatar_wilson') || iconAt(minimap, 'wilson');
     }
+    prefab = (anim && spriteVariant(prefab, anim)) || prefab;
+    const shared = sharedArt[prefab];
+    // Resolve the entire minimap tier before considering inventory and entity art.
+    return iconAt(minimap, mapNames[prefab]) || iconAt(minimap, prefab) || iconAt(minimap, shared) ||
+      iconAt(objects, prefab) || iconAt(objects, shared) ||
+      iconAt(inventory, prefab) || iconAt(inventory, shared) ||
+      iconAt(entities, prefab) || iconAt(entities, shared);
+  }
+
+  function itemIcon(name) {
+    // A carried object or recipe should use its inventory image first.
+    if (!state.manifest.available) return null;
+    return iconAt(state.manifest.inventory, name) || resolveSpritePath(name);
+  }
+
+  function missingIcon(rel) {
+    if (state.sprites.get(rel) === null) return;
+    state.sprites.set(rel, null);
+    console.warn('Missing replay icon', rel);
+    requestAnimationFrame(renderFrame);
+  }
+
+  function getSprite(prefab, isGhost = false, anim = '') {
+    const rel = resolveSpritePath(prefab, isGhost, anim);
+    if (!rel) return null;
+    if (state.sprites.has(rel)) return state.sprites.get(rel);
     const img = new Image();
     img.onload = () => requestAnimationFrame(renderFrame);
-    img.src = `/assets/${rel}`;
-    state.sprites.set(cacheKeyName, img);
+    img.onerror = () => {
+      if (state.sprites.get(rel) === img) missingIcon(rel);
+    };
+    state.sprites.set(rel, img);
+    img.src = '/assets/' + rel;
     return img;
   }
 
@@ -1055,23 +1131,105 @@
   const buffered = (verb) => [1, 2, 4, 6, 7, 8].includes(verb);
   const effects = { dropperweb: 5, spiderden_2: 9, spiderden_3: 9, tentacle: 4, bigshadowtentacle: 4.5, sporecloud: 3.5, spore_moon: 3 };
   const families = {
-    hazard: ['tentacle', 'dropperweb', 'spiderden', 'sporecloud', 'spore_moon', 'firepit_spike'],
+    hazard: ['tentacle', 'dropperweb', 'spiderden', 'spiderhole', 'sporecloud', 'spore_moon', 'firepit_spike',
+      'spider_web_spit', 'spider_spit', 'bishop_targeting_fx', 'bishop_charge', 'bishop_charge2_fx', 'minotaur_blood_big', 'houndfire',
+      'bigshadowtentacle', 'shadowtentacle', 'ruinsnightmare_horn_attack', 'monkeyprojectile'],
     spider: ['spider'],
     clockwork: ['knight', 'bishop', 'rook'],
-    shadow: ['shadow', 'nightmare', 'terrorbeak', 'crawlinghorror'],
-    hound: ['hound', 'warg'],
+    shadow: ['shadow', 'nightmare', 'terrorbeak', 'crawlinghorror', 'crawlingnightmare', 'nightmarebeak', 'ruinsnightmare'],
+    hound: ['hound', 'firehound', 'icehound', 'warg'],
     heavy: ['minotaur', 'ancient_guardian', 'beefalo', 'deerclops', 'bearger', 'tallbird'],
-    wing: ['bat', 'bee', 'butterfly', 'bird', 'crow'],
-    wall: ['wall', 'pillar', 'column'],
-    tree: ['tree', 'evergreen'],
-    rock: ['rock', 'boulder'],
+    wing: ['bat', 'bee', 'killerbee', 'molebat', 'butterfly', 'bird', 'crow'],
+    pillar: ['pillar', 'column'],
+    wall: ['wall'],
+    rubble: ['brokenwall', 'ruins_rubble'],
+    mushroom: ['mushtree'],
+    flower: ['flower_cave'],
+    tree: ['evergreen', 'deciduoustree', 'twiggytree', 'livingtree', 'cave_banana_tree'],
+    rock: ['rock', 'rock1', 'rock2', 'boulder', 'stalagmite', 'ruins_cavein_obstacle'],
+    fissure: ['fissure', 'nightmarefissure'],
+    marker: ['teamleader', 'beefaloherd', 'lightninggoatherd', 'crabking_spawner', 'dragonfly_spawner', 'minotaur_spawner'],
   };
   const familyEntries = Object.entries(families);
   function family(e) {
-    return (
-      familyEntries.find(([, names]) => names.some((n) => e.prefab.includes(n)))?.[0] ||
-      (e.flags & 512 ? 'hazard' : 'other')
-    );
+    if (e.flags & 1024) return 'other';
+    const name = spriteVariant(e.prefab, e.anim || '') || e.prefab;
+    if (name === 'rook_charge_lane') return 'hazard';
+    if (name === 'spiderhole_rock') return 'rock';
+    return familyEntries.find(([, names]) =>
+      names.some((n) => name === n || name.startsWith(n + '_')))?.[0] ||
+      (e.flags & 512 ? 'hazard' : 'other');
+  }
+
+  function drawIcon(ctx, image, x, y, size, prefab = '') {
+    ctx.save();
+    ctx.imageSmoothingEnabled = true;
+    ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
+    ctx.shadowBlur = 5;
+    ctx.shadowOffsetY = 2;
+    let scale = size / Math.max(image.naturalWidth, image.naturalHeight);
+    // Adjacent wall segments sit one world unit apart, including the rubble.
+    if (prefab.startsWith('wall_ruins') || prefab.startsWith('brokenwall_ruins')) {
+      scale = Math.min(scale, Math.max(8, state.cam.scale) / image.naturalWidth);
+    }
+    const w = image.naturalWidth * scale, h = image.naturalHeight * scale;
+    ctx.drawImage(image, x - w / 2, y - h / 2, w, h);
+    ctx.restore();
+    return Math.max(w, h);
+  }
+
+  function drawScenery(canvas, ctx, entity, radius, label) {
+    if (!Number.isFinite(entity.x) || !Number.isFinite(entity.z)) return;
+    const [x, y] = worldToScreen(canvas, entity.x, entity.z);
+    const r = Math.max(3, radius * state.cam.scale);
+    const size = Math.min(240, r * 3.1);
+    if (x < -size || y < -size || x > canvas.width + size || y > canvas.height + size) return;
+    const icon = getSprite(entity.prefab);
+    if (icon?.complete && icon.naturalWidth) drawIcon(ctx, icon, x, y, size, entity.prefab);
+    else shape(ctx, family(entity), x, y, r, roleColor(entity.prefab, 0));
+    label(entity, x, y, r);
+  }
+
+  const groundEffects = new Set(['warningshadow', 'ruins_cavein_obstacle_rubble_fx', 'ground_chunks_breaking']);
+
+  // Native terrain includes an opening snapshot of destructible objects.
+  // Retain only scenery without a corresponding entity in that opening frame.
+  // Otherwise the snapshot would bring a broken wall back after a charge.
+  function staticScenery(obstacles, entities) {
+    const live = new Map(entities.map((e) => [e.guid, e.prefab]));
+    return obstacles.filter((ob) => live.get(ob.id) !== ob.prefab &&
+      !groundEffects.has(ob.prefab) && ob.prefab !== 'ruins_cavein_obstacle');
+  }
+
+  // These short-lived cues are drawn underneath actors and only while recorded.
+  function drawGroundEffect(ctx, entity, x, y, scale) {
+    const shadow = entity.prefab === 'warningshadow';
+    const size = Math.max(10, Math.min(72, scale * (shadow ? 2.2 : 1.5)));
+    const image = getSprite(entity.prefab, false, entity.anim);
+    ctx.save();
+    if (image?.complete && image.naturalWidth) {
+      const h = size * image.naturalHeight / image.naturalWidth;
+      ctx.globalAlpha = 0.72;
+      ctx.drawImage(image, x - size / 2, y - h / 2, size, h);
+    } else if (shadow) {
+      ctx.beginPath();
+      ctx.ellipse(x, y, size * 0.5, size * 0.24, 0, 0, tau);
+      ctx.fillStyle = 'rgba(8, 5, 13, 0.55)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(241, 218, 171, 0.42)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+    } else {
+      ctx.globalAlpha = 0.7;
+      shape(ctx, 'rubble', x, y, size * 0.38, '#ad937e');
+    }
+    ctx.restore();
+  }
+
+  function replayLabel(entity, names, status) {
+    const title = names ? entity.prefab : '';
+    const detail = status && entity.anim ? '[' + entity.anim + ':' + (entity.anim_frame ?? 0) + ']' : '';
+    return title && detail ? title + ' ' + detail : title || detail;
   }
 
   // Imported combat angles already use +sin for world Z. Native Transform angles use -sin.
@@ -1103,10 +1261,54 @@
       ctx.lineTo(-r, -r);
       ctx.lineTo(-r * 0.4, 0);
       ctx.lineTo(-r, r);
+    } else if (kind === 'pillar') {
+      ctx.rect(-r * 0.42, -r * 0.8, r * 0.84, r * 1.6);
+      ctx.rect(-r * 0.7, -r, r * 1.4, r * 0.28);
+      ctx.rect(-r * 0.7, r * 0.72, r * 1.4, r * 0.28);
+    } else if (kind === 'rubble') {
+      ctx.moveTo(-r, r * 0.5);
+      ctx.lineTo(-r * 0.6, -r * 0.4);
+      ctx.lineTo(-r * 0.15, -r * 0.1);
+      ctx.lineTo(r * 0.28, -r * 0.6);
+      ctx.lineTo(r, r * 0.5);
+    } else if (kind === 'tree') {
+      ctx.moveTo(0, -r);
+      ctx.lineTo(r, r * 0.5);
+      ctx.lineTo(r * 0.2, r * 0.5);
+      ctx.lineTo(r * 0.2, r);
+      ctx.lineTo(-r * 0.2, r);
+      ctx.lineTo(-r * 0.2, r * 0.5);
+      ctx.lineTo(-r, r * 0.5);
+    } else if (kind === 'mushroom') {
+      ctx.arc(0, -r * 0.1, r, Math.PI, tau);
+      ctx.lineTo(r * 0.24, 0);
+      ctx.lineTo(r * 0.32, r);
+      ctx.lineTo(-r * 0.32, r);
+      ctx.lineTo(-r * 0.24, 0);
+    } else if (kind === 'flower') {
+      ctx.moveTo(-r, 0);
+      ctx.lineTo(0, r);
+      ctx.lineTo(r, 0);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.arc(0, -r * 0.36, r * 0.5, 0, tau);
+    } else if (kind === 'marker') {
+      ctx.arc(0, 0, r * 0.65, 0, tau);
+      ctx.stroke();
+      ctx.restore();
+      return;
+    } else if (kind === 'fissure') {
+      ctx.moveTo(-r, r * 0.24);
+      ctx.lineTo(-r * 0.21, -r * 0.4);
+      ctx.lineTo(r * 0.21, r * 0.4);
+      ctx.lineTo(r, -r * 0.24);
+      ctx.stroke();
+      ctx.restore();
+      return;
     } else if (kind === 'wall') ctx.rect(-r, -r, r * 2, r * 2);
     else if (kind === 'other') ctx.arc(0, 0, r * 0.8, 0, tau);
     else {
-      const n = { clockwork: 8, shadow: 24, heavy: 6, wing: 4, rock: 5, tree: 3, hazard: 3 }[kind];
+      const n = { clockwork: 8, shadow: 24, heavy: 6, wing: 4, rock: 5, hazard: 3 }[kind];
       for (let i = 0; i < n; i++) {
         const a = (i * tau) / n - Math.PI / 2,
           len = kind === 'shadow' && i % 2 ? r * 0.5 : r;
@@ -1324,6 +1526,30 @@
     const showMapUNet = $('optMapUNet').checked;
     const showEvalHp = $('optEvalHp').checked;
 
+    const names = $('optNames').checked, status = $('optStatus').checked;
+    const labelBoxes = [];
+    function drawLabel(entity, x, y, radius, kind = 'object', selected = false) {
+      if (!names && !status) return;
+      const player = kind === 'player', ghost = kind === 'ghost';
+      const text = replayLabel(entity, names, status);
+      if (!text) return;
+      ctx.save();
+      ctx.font = player ? 'bold 10.5px ui-monospace, monospace' : '10px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      const width = ctx.measureText(text).width + 6;
+      const left = x + radius + 4 + width <= w ? x + radius + 4 : x - radius - 4 - width;
+      const top = y + (ghost ? 5 : player ? -8 : -12);
+      if (player || selected || !labelBoxes.some((box) =>
+        left < box.right + 4 && left + width + 4 > box.left && top < box.top + 16 && top + 16 > box.top)) {
+        labelBoxes.push({ left, right: left + width, top });
+        ctx.fillStyle = 'rgba(10, 14, 22, 0.84)';
+        ctx.fillRect(left, top, width, 14);
+        ctx.fillStyle = ghost ? '#52e5ff' : player ? '#ffe9a8' : '#f3ede0';
+        ctx.fillText(text, left + 3, top + 11);
+      }
+      ctx.restore();
+    }
+
     // Layer 0: Offscreen static terrain blit (<0.4 ms).
     if (showTiles && tr?.canvas) {
       const [x0, y0] = worldToScreen(canvas, b.minX, b.maxZ);
@@ -1386,17 +1612,15 @@
           ctx.beginPath(); ctx.arc(sx, sy, sr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
         }
       }
-      if (tr.static_obstacles) {
-        const liveGuids = new Set((frame?.entities || []).map((e) => e.guid));
-        for (const ob of tr.static_obstacles) {
-          if (liveGuids.has(ob.id)) continue;
-          const [sx, sy] = worldToScreen(canvas, ob.x, ob.z);
-          const sr = Math.max(3, ob.radius * state.cam.scale);
-          ctx.fillStyle = 'rgba(130, 144, 166, 0.45)';
-          ctx.strokeStyle = 'rgba(205, 215, 232, 0.78)';
-          ctx.lineWidth = 1.2;
-          shape(ctx, family(ob)==='other'?'rock':family(ob),sx,sy,sr,roleColor(ob.prefab,0));
-        }
+    }
+    for (const ob of tr?.scenery || []) {
+      drawScenery(canvas, ctx, ob, ob.radius, drawLabel);
+    }
+    // Some Guardian recordings only identify the flowers as light sources.
+    for (const light of frame?.lights || []) {
+      if (light.prefab.startsWith('flower_cave') &&
+          !frame.entities.some((e) => e.guid === light.guid && e.prefab === light.prefab)) {
+        drawScenery(canvas, ctx, light, 0.65, drawLabel);
       }
     }
 
@@ -1530,25 +1754,28 @@
       vignette.addColorStop(.60,'#7e000000'); vignette.addColorStop(1,'#9c142448');
       ctx.fillStyle=vignette; ctx.fillRect(0,0,w,h);
     }
-    // Track placed label boxes so adjacent labels never overlap without flickering on body movement.
-    const labelBoxes = [];
-    function reserve(x, y, width, height) {
-      for (const box of labelBoxes) {
-        if (x < box.x + box.w + 4 && x + width + 4 > box.x && y < box.y + box.h + 2 && y + height + 2 > box.y) {
-          return false;
-        }
+    // Layer 3: Ground effects and fallen rocks sit behind combatants.
+    let entities = frame.entities || [];
+    if (entities.some((e) => groundEffects.has(e.prefab) || e.prefab === 'ruins_cavein_obstacle')) {
+      const rocks = [], actors = [];
+      for (const e of entities) {
+        if (!hasFinitePos(e)) continue;
+        if (groundEffects.has(e.prefab)) {
+          const [sx, sy] = worldToScreen(canvas, e.pos.x, e.pos.z);
+          drawGroundEffect(ctx, e, sx, sy, state.cam.scale);
+        } else if (e.prefab === 'ruins_cavein_obstacle') rocks.push(e);
+        else actors.push(e);
       }
-      labelBoxes.push({ x, y, w: width, h: height });
-      return true;
+      entities = rocks.concat(actors);
     }
-    // Layer 3: Entities.
-    for (const ent of frame.entities || []) {
+    for (const ent of entities) {
       if (!hasFinitePos(ent)) continue;
       const [sx, sy] = worldToScreen(canvas, ent.pos.x, ent.pos.z);
       const rPx = Math.max(5, (ent.phys_radius || 0.5) * state.cam.scale);
       const margin = Math.max(100, rPx + 30, 20 * state.cam.scale);
       if ((sx < -margin || sx > w + margin || sy < -margin || sy > h + margin) && !(ent.flags & 2)) continue;
-      const col = roleColor(ent.prefab, ent.flags || 0);
+      const displayPrefab = spriteVariant(ent.prefab, ent.anim || '', ent.tags) || ent.prefab;
+      const col = roleColor(displayPrefab, ent.flags || 0);
       const isSelected = state.selectedGuid === ent.guid && !!state.selectedDiff === isDiffPane;
       const obs = side?.entities_obs?.find((o, i) => (o.guid != null ? o.guid === ent.guid : ent.slot != null && (o.slot ?? i) === ent.slot));
       const entSlot = ent.slot ?? obs?.slot ?? null;
@@ -1579,19 +1806,15 @@
         ctx.stroke();
         ctx.restore();
       }
-      const spr = getSprite(ent.prefab);
+      const spr = getSprite(displayPrefab);
       const hasIcon = Boolean(spr && spr.complete && spr.naturalWidth > 0);
       const entWorldSpan = Math.max(2.1, (ent.phys_radius || 0.5) * 3.1);
-      const iconSz = Math.max(26, Math.min(240, entWorldSpan * state.cam.scale));
-      const visualR = hasIcon ? iconSz * 0.44 : Math.max(6, rPx * 0.9);
+      const iconSz = ent.prefab === 'ruins_cavein_obstacle'
+        ? Math.max(12, Math.min(80, 1.6 * state.cam.scale))
+        : Math.max(26, Math.min(240, entWorldSpan * state.cam.scale));
+      let visualR = Math.max(6, rPx * 0.9);
       if (hasIcon) {
-        // Render clean transparent Klei sprite directly on the terrain with soft ground drop-shadow.
-        ctx.save();
-        ctx.shadowColor = 'rgba(0, 0, 0, 0.65)';
-        ctx.shadowBlur = 5;
-        ctx.shadowOffsetY = 2;
-        ctx.drawImage(spr, sx - iconSz / 2, sy - iconSz / 2, iconSz, iconSz);
-        ctx.restore();
+        visualR = drawIcon(ctx, spr, sx, sy, iconSz, displayPrefab) * 0.44;
         if (isSelected) {
           ctx.strokeStyle = '#ffffff';
           ctx.lineWidth = 2.2;
@@ -1649,19 +1872,7 @@
         ctx.fillText('#' + entSlot, sx - 9, sy + tickR + 13);
       }
 
-      // Label + anim/SG badge with crisp dark pill backdrop.
-      if (state.cam.scale >= 6 || isSelected) {
-        ctx.font = '10px ui-monospace, monospace';
-        const label = ent.anim ? `${ent.prefab} [${ent.anim}:${ent.anim_frame}]` : ent.prefab;
-        const tw = ctx.measureText(label).width;
-        const lx = sx + tickR + 5;
-        if (isSelected || reserve(lx - 2, sy - 12, tw + 6, 13)) {
-          ctx.fillStyle = 'rgba(10, 14, 22, 0.82)';
-          ctx.fillRect(lx - 2, sy - 12, tw + 5, 13);
-          ctx.fillStyle = '#f3ede0';
-          ctx.fillText(label, lx, sy - 2);
-        }
-      }
+      drawLabel(ent, sx, sy, tickR, 'object', isSelected);
 
       // Evaluator-only HP bar (strictly hidden on live traces where ent.hp == null).
       if (showEvalHp && ent.hp !== null && ent.hp !== undefined) {
@@ -1718,7 +1929,8 @@
         }
       }
 
-      const wSpr = getSprite(p.prefab || 'wilson', Boolean(p.flags & (1 << 7)));
+      const ghost = Boolean(p.flags & (1 << 7));
+      const wSpr = getSprite(p.prefab || 'wilson', ghost);
       const hasWilsonIcon = Boolean(wSpr && wSpr.complete && wSpr.naturalWidth > 0);
       if (hasWilsonIcon) {
         ctx.save();
@@ -1738,7 +1950,7 @@
           ctx.beginPath(); ctx.arc(px, py, pr, 0, Math.PI * 2); ctx.stroke();
         }
       } else {
-        ctx.fillStyle = '#f5d484';
+        ctx.fillStyle = ghost ? '#a3eaff' : '#f5d484';
         ctx.beginPath(); ctx.arc(px, py, Math.max(5, pr * 0.8), 0, Math.PI * 2); ctx.fill();
         ctx.strokeStyle = state.selectedGuid === p.guid ? '#ffffff' : '#ffd166';
         ctx.lineWidth = 2.2;
@@ -1753,13 +1965,7 @@
       ctx.lineTo(px + dx * (pVisR + 7), py - dz * (pVisR + 7));
       ctx.stroke();
 
-      ctx.font = 'bold 10.5px ui-monospace, monospace';
-      const pLabel = `${p.prefab} [${p.anim}:${p.anim_frame}]`;
-      const ptw = ctx.measureText(pLabel).width;
-      ctx.fillStyle = 'rgba(12, 16, 26, 0.86)';
-      ctx.fillRect(px + pVisR + 4, py - 8, ptw + 6, 14);
-      ctx.fillStyle = '#ffe9a8';
-      ctx.fillText(pLabel, px + pVisR + 7, py + 3);
+      drawLabel(p, px, py, pVisR, 'player');
     }
 
     // Layer 4: Ghost Diff Overlay (cyan translucent candidate + Δpos error vectors).
@@ -1780,15 +1986,17 @@
         ctx.fillStyle = 'rgba(82, 229, 255, 0.28)';
         ctx.lineWidth = 2;
         ctx.beginPath(); ctx.arc(gx, gy, gr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        drawLabel(gp, gx, gy, gr, 'ghost');
       }
       for (const ge of (ghostFrame.entities || [])) {
-        if (!hasFinitePos(ge)) continue;
+        if (!hasFinitePos(ge) || groundEffects.has(ge.prefab)) continue;
         const [gx, gy] = worldToScreen(canvas, ge.pos.x, ge.pos.z);
         const gr = Math.max(4, (ge.phys_radius || 0.5) * state.cam.scale);
         ctx.strokeStyle = 'rgba(82, 229, 255, 0.75)';
         ctx.fillStyle = 'rgba(82, 229, 255, 0.16)';
         ctx.lineWidth = 1.3;
         ctx.beginPath(); ctx.arc(gx, gy, gr, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+        drawLabel(ge, gx, gy, gr, 'ghost');
       }
     }
   }
@@ -1933,7 +2141,7 @@
           const i = start + offset,
             it = items.get(i),
             name = it?.prefab || '';
-          const icon = state.manifest.inventory?.[name];
+          const icon = itemIcon(name);
           const art = icon
             ? '<img src="/assets/' + esc(icon) + '" alt="' + esc(name) + '">'
             : esc(name.slice(0, 4)) || '·';
@@ -1967,10 +2175,10 @@
       ? '<h2>Recipes <span>Build · Known · Pending</span></h2><div class="slots">' +
         Array.from({ length: 24 }, (_, i) => {
           const r = recipes.get(i),
-            name = r?.prefab || r?.name || '';
+            name = r?.prefab || hashToPrefab.get(r?.name) || String(r?.name ?? '');
           const status = r?.pending_inv_gate ? 'blocked' : r?.can_build ? 'ready' : r?.knows ? 'known' : '';
           const selected = rl.verb === 8 && rl.arg1 === i;
-          const rIcon = state.manifest.inventory?.[name] || state.manifest.entities?.[name] || (r && hashToIcon.get(r.name));
+          const rIcon = itemIcon(name) || itemIcon(hashToPrefab.get(r?.name));
           const rArt = rIcon
             ? '<img src="/assets/' + esc(rIcon) + '" alt="' + esc(name) + '">'
             : esc(name.slice(0, 4) || '·');
@@ -1989,6 +2197,23 @@
         }).join('') +
         '</div>'
       : '';
+  }
+
+  const playerStates = [
+    ['MOVING', 'MOV'], ['BUSY', 'BUSY'], ['ATTACKING', 'ATK'], ['FLINCHING', 'HIT'],
+    ['CRAFTING', 'CRF'], ['ON_ROAD', 'RD'], ['ON_WEB', 'WEB'], ['GHOST', 'GH'],
+    ['FROZEN', 'ICE'], ['ELECTROCUTED', 'ZAP'], ['FIRE', 'FIRE'],
+  ];
+  function playerStatus(flags, nightVision) {
+    const active = playerStates.filter((_, i) => flags & (1 << i));
+    if (nightVision) active.push(['NV', 'NV']);
+    const row = $('status');
+    const compact = active.length > 4;
+    row.classList.toggle('compact', compact);
+    row.innerHTML = active.map(([name, short]) =>
+      '<span class="tag-pill ' + (name === 'NV' ? 'eval' : 'equip') + '" title="' + name +
+      '" aria-label="' + name + '">' + (compact ? short : name) + '</span>'
+    ).join('');
   }
 
   function hud(p, rl) {
@@ -2026,24 +2251,7 @@
         lit || nv ? 1 : capped ? 0 : remaining / 120,
         lit || nv ? '#5bc28c' : '#ed5959'
       );
-    const flags = [
-      'MOVING',
-      'BUSY',
-      'ATTACKING',
-      'FLINCHING',
-      'CRAFTING',
-      'ON_ROAD',
-      'ON_WEB',
-      'GHOST',
-      'FROZEN',
-      'ELECTROCUTED',
-      'FIRE',
-    ];
-    $('status').innerHTML =
-      flags
-        .filter((_, i) => p.flags & (1 << i))
-        .map((n) => '<span class="tag-pill equip">' + n + '</span>')
-        .join('') + (nv ? '<span class="tag-pill eval">NV</span>' : '');
+    playerStatus(p.flags, nv);
     inventory(p, rl);
     $('policy').hidden = !rl;
     if (!rl) {
@@ -2369,6 +2577,10 @@
     const data = state.latestFrameData;
     const frame = data && data.frame;
     const diffFrame = data && data.diff_frame;
+    // Derive each pane's terrain-only names from its opening snapshot, even
+    // when the split view is first opened later in the replay.
+    if (frame && state.terrain) state.terrain.scenery ??= staticScenery(state.terrain.static_obstacles || [], frame.entities);
+    if (diffFrame && state.diffTerrain) state.diffTerrain.scenery ??= staticScenery(state.diffTerrain.static_obstacles || [], diffFrame.entities);
 
     if (frame && hasFinitePos(frame.player) && $('optFollow').checked) {
       state.cam.x = frame.player.pos.x;
@@ -2838,6 +3050,12 @@
 
   function bindInteractions() {
     legend();
+    for (const panel of [$('equipWrap'), $('recipes')]) {
+      panel.addEventListener('error', (event) => {
+        const src = event.target.getAttribute('src');
+        if (src?.startsWith('/assets/')) missingIcon(src.slice('/assets/'.length));
+      }, true);
+    }
     for (const kind of Object.keys(eventColors)) $('evFilter').add(new Option(kind, kind));
     for (const group of ['Hit', 'Kill/Death', 'Craft/Drop', 'RPC', 'Div']) {
       const pair = document.createElement('span');
@@ -2871,7 +3089,7 @@
     });
 
     // Toggles re-render immediately (and re-fetch fog / MapUNet for current tick when re-enabled!).
-    ['optTiles','optRoads','optCapsules','optSlots','optRays','optLights','optCreep','optEvalHp','optFollow','optTopology','optFullbright','optTrails'].forEach((id) => {
+    ['optTiles','optRoads','optCapsules','optSlots','optNames','optStatus','optRays','optLights','optCreep','optEvalHp','optFollow','optTopology','optFullbright','optTrails'].forEach((id) => {
       $(id).addEventListener('change', () => renderFrame());
     });
     $('optTrails').onchange=()=>{if ($('optTrails').checked) loadTrailHistory(state.tick);};
@@ -3071,8 +3289,8 @@
     state.terrain = terrain;
     if (meta.has_diff) state.diffTerrain = await apiJson('/api/terrain?diff=1');
     state.manifest = manifest;
-    for (const icons of [manifest.entities, manifest.inventory]) {
-      for (const [name, path] of Object.entries(icons || {})) hashToIcon.set(kleiHash(name), path);
+    for (const icons of [manifest.entities, manifest.minimap, manifest.inventory, manifest.objects, mapNames]) {
+      for (const name of Object.keys(icons || {})) hashToPrefab.set(kleiHash(name), name);
     }
     state.summary=summary;
     $('chart').hidden=!summary.length;
@@ -3085,7 +3303,7 @@
     $('metaBadge').textContent = `${m.label || 'replay'} · ${m.shard || 'surface'} · seed=${m.seed ?? 0} · ${meta.total_ticks}t${m.outcome ? ` · ${m.outcome}` : ''}`;
     $('chipMain').textContent = `Primary: ${m.label || 'replay'}${m.is_live_trace ? ' [LIVE]' : ' [SIM]'}`;
     $('chipAssets').textContent = manifest.available
-      ? `Assets: ${Object.keys(manifest.tiles||{}).length} tiles / ${Object.keys(manifest.entities||{}).length} mobs / ${Object.keys(manifest.minimap||{}).length} map / ${Object.keys(manifest.inventory||{}).length} inv`
+      ? `Assets: ${Object.keys(manifest.tiles||{}).length} tiles / ${Object.keys(manifest.entities||{}).length} mobs / ${Object.keys(manifest.minimap||{}).length} map / ${Object.keys(manifest.inventory||{}).length} inv / ${Object.keys(manifest.objects||{}).length} poses`
       : 'Vector Fallback (run npm run viewer:extract-assets)';
 
     if (meta.tick_range) {

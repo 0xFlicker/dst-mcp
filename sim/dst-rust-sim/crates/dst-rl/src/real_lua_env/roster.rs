@@ -284,8 +284,8 @@ impl Scenario {
             CvS1CaveSpiders | CvS2CaveSpiderCorridor => id == 11, // stalagmite corridors
             CvS2SlurperShadow => id == 12, // ruins room
             CvS2RuinsClockworkPair => id == 13, // labyrinth bridge
-            AncientGuardian
-            | CvS1RuinsClockworkSingle
+            AncientGuardian => false, // Guardian worldgen rooms are loaded independently of DSTCA001.
+            CvS1RuinsClockworkSingle
             | CvS2EvadeRuinsDisaster => matches!(id, 12 | 13), // ruins room or labyrinth bridge
             CvS1BunnymanSolo | CvS2BunnymanMeatAvoid => id == 14, // bunny village
             _ => match self.shard() {
@@ -406,7 +406,7 @@ pub(super) struct MobPlan {
 }
 
 impl MobPlan {
-    fn hostile(prefab: &'static str) -> Self {
+    pub(super) fn hostile(prefab: &'static str) -> Self {
         Self {
             prefab,
             stance: Stance::Hostile,
@@ -975,13 +975,7 @@ impl EpisodePlan {
                 tier = KitTier::T4Ruins;
                 opts.force_weapon = Some("hambat");
                 opts.force_double_armor = true;
-                plan.mobs = vec![MobPlan::hostile("minotaur").with_dist(11.0)];
-                plan.ground = vec![
-                    "pillar_ruins",
-                    "pillar_ruins",
-                    "pillar_ruins",
-                    "pillar_ruins",
-                ];
+                // The boss and room props share the worldgen spawner's coordinate frame.
             }
 
             // ---------------- Overworld Stage A (13) ----------------

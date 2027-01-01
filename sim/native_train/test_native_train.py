@@ -785,6 +785,22 @@ class TrainingTests(unittest.TestCase):
         weights = cur.weights(specs)
         self.assertLess(weights[0], weights[1])
 
+    def test_guardian_training_rejects_wrong_bank_before_worker_launch(self):
+        path = self.root / "worlds.json"
+        opts = dict(scenario_mix=["ancient_guardian"], arena_bank_path=str(path))
+        for split, training in (("train", True), ("val", False)):
+            path.write_text(json.dumps(dict(schema="dst_guardian_rooms_v2", split=split, rooms=[{}])))
+            configs = scenario_configs("caves", 4, 42, True, opts, training=training)
+            self.assertEqual(configs[0].spec.name, "ancient_guardian")
+            with self.assertRaisesRegex(ValueError, "Guardian"):
+                scenario_configs("caves", 4, 42, True, opts, training=not training)
+        with self.assertRaisesRegex(ValueError, "locked test"):
+            scenario_configs("caves", 4, 42, True,
+                             dict(opts, arena_bank_path=str(self.root / "test.json")), training=True)
+        with self.assertRaisesRegex(ValueError, "separate worldgen"):
+            scenario_configs("caves", 4, 42, True,
+                             dict(opts, scenario_mix=["ancient_guardian", "caves_survival"]), training=True)
+
     def test_shard_conflicts_before_pool_creation(self):
         with patch.object(MultiScenarioPool, "from_configs") as create:
             for shard, opts in [("overworld", {"shard": "caves"}), ("all", {"shard": "bad"}),

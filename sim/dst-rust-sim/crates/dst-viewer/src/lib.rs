@@ -18,6 +18,8 @@ pub use server::{
 
 #[cfg(test)]
 mod tests {
+    mod icons;
+
     use super::*;
     use byteorder::{LittleEndian, WriteBytesExt};
     use dst_core::{Guid, Vec3, TICK_DT_F64};
@@ -1628,6 +1630,7 @@ mod tests {
             "entities",
             "inventory",
             "minimap",
+            "objects",
             "tiles/grass.png",
             "manifest.json",
         ]
@@ -2103,13 +2106,12 @@ mod tests {
         let html = include_str!("web/index.html");
         assert!(html.contains("const entSlot = ent.slot ?? obs?.slot ?? null;"));
         assert!(html.contains("avatar_wilson"));
-        assert!(html.contains("minimap[key] || inventory[key] || entities[key]"));
         assert!(html.contains("traceRoundedCell"));
         assert!(html.contains("destination-out"));
         assert!(html.contains("id=\"optSlots\""));
         assert!(html.contains("id=\"optRays\">Rays"));
         assert!(html.contains("baseLandTid"));
-        assert!(html.contains("liveGuids.has(ob.id)"));
+        icons::check_viewer_behavior();
         assert!(html.contains("id=\"risk\""));
         assert!(html.contains("EVADE ADVISED"));
         assert!(html.contains("is_designated_target"));

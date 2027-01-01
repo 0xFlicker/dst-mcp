@@ -1147,6 +1147,47 @@ mod tests {
         assert!(loaders_ok);
     }
 
+    #[test]
+    fn inactive_carried_body_follows_its_owner_through_physics_steps() {
+        let host = bare_host();
+        let (owner, item): (u32, u32) = host
+            .lua()
+            .load(
+                r#"
+                local function make()
+                    local e = TheSim:CreateEntity()
+                    local inst = { entity = e, GUID = e:GetGUID() }
+                    Ents[inst.GUID] = inst
+                    e:AddTransform()
+                    e:AddPhysics()
+                    return inst
+                end
+                local owner, item = make(), make()
+                owner.Physics:SetMass(75)
+                owner.Physics:SetCapsule(0.5, 1)
+                item.Physics:SetActive(false)
+                item.entity:SetParent(owner.entity)
+                item.Transform:SetPosition(0, 0, 1)
+                owner.Physics:SetMotorVel(6, 0, 0)
+                return owner.GUID, item.GUID
+                "#,
+            )
+            .eval()
+            .unwrap();
+        for _ in 0..20 {
+            host.step_physics(TICK_DT_F32).unwrap();
+        }
+        let st = host.state().borrow();
+        let owner = st.entities.world_position(dst_core::Guid(owner));
+        assert!(owner.x > 3.0);
+        let item = dst_core::Guid(item);
+        let body = st.entities.get(item).unwrap().physics_body.unwrap();
+        let expected = owner + dst_core::Vec3::new(0.0, 0.0, 1.0);
+        assert_eq!(st.entities.world_position(item), expected);
+        assert_eq!(st.spatial.get_position(item), Some(expected));
+        assert_eq!(st.physics.get_position(body), expected);
+    }
+
     /// Regression test for `F-023`: retiring a translated parent detaches surviving children and
     /// immediately resynchronizes child & grandchild transforms in `SpatialIndex`, `Physics`, and `LightWorld`.
     #[test]

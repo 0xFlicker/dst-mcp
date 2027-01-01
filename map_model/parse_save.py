@@ -17,7 +17,7 @@ import re
 import struct
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Tuple
+from typing import Collection, Dict, Iterator, List, Optional, Sequence, Tuple
 
 import numpy as np
 
@@ -43,6 +43,8 @@ _RE_MAP_FN = re.compile(
     re.S,
 )
 _RE_TILES_B64 = re.compile(r'\btiles="([^"]+)"')
+_RE_NODE_MAP = re.compile(r'\bnodeidtilemap="([^"]+)"')
+_RE_NODE_TAGS = re.compile(r'\btags=\{([^}]*)\}')
 _RE_WIDTH = re.compile(r'\bwidth=(\d+)')
 _RE_HEIGHT = re.compile(r'\bheight=(\d+)')
 _RE_PREFAB = re.compile(r'\bprefab="([^"]+)"')
@@ -241,7 +243,11 @@ def _parse_tiles(map_body: str) -> Tuple[int, int, np.ndarray]:
         raise ValueError("Missing width, height, or tiles in map_fn.")
     width = int(m_w.group(1))
     height = int(m_h.group(1))
-    raw = base64.b64decode(m_t.group(1))
+    return width, height, _decode_grid(m_t.group(1), width, height)
+
+
+def _decode_grid(encoded: str, width: int, height: int) -> np.ndarray:
+    raw = base64.b64decode(encoded, validate=True)
     expected_bytes = width * height * 2
     if raw[:4] == b"VRSN":
         header_len = len(raw) - expected_bytes
@@ -251,9 +257,25 @@ def _parse_tiles(map_body: str) -> Tuple[int, int, np.ndarray]:
             )
         body = raw[header_len:]
     else:
-        body = raw[:expected_bytes]
-    tiles = np.frombuffer(body, dtype="<u2").reshape(height, width).copy()
-    return width, height, tiles
+        body = raw
+    return np.frombuffer(body, dtype="<u2").reshape(height, width).copy()
+
+
+def node_map_and_tags(map_body: str, width: int, height: int) -> tuple[np.ndarray, list[dict]]:
+    """Read the one-based area grid and corresponding topology tags for native map queries."""
+    data = _RE_NODE_MAP.search(map_body)
+    ids = _RE_IDS.search(map_body)
+    nodes = re.search(r'\bnodes=\{', map_body)
+    if not (data and ids and nodes):
+        raise ValueError("Missing node grid or topology in map_fn")
+    names = _RE_QUOTED.findall(ids.group(1))
+    records, _ = _extract_balanced_braces(map_body, nodes.end() - 1)
+    tags = _RE_NODE_TAGS.findall(records)
+    if len(names) != len(tags) or not names:
+        raise ValueError("Incomplete map topology tags")
+    grid = _decode_grid(data.group(1), width, height)
+    return grid, [{"id": name, "tags": _RE_QUOTED.findall(row)}
+                  for name, row in zip(names, tags)]
 
 
 def _strip_nested_braces(record: str) -> str:
@@ -282,18 +304,13 @@ def _strip_nested_braces(record: str) -> str:
     return "".join(out)
 
 
-def _parse_entities(
-    text: str, width: int, height: int, spec: ShardSpec
-) -> Tuple[np.ndarray, np.ndarray]:
-    poi_rows: List[Tuple[int, int, int]] = []
-    spawn_rows: List[Tuple[int, int]] = []
-    spawn_set = set(spec.spawn_prefabs)
-
+def entity_positions(
+    text: str, prefabs: Optional[Collection[str]] = None
+) -> Iterator[Tuple[str, float, float]]:
+    """Yield top-level entity positions at the original save precision."""
     for m in _RE_ENT_BLOCK.finditer(text):
         prefab = m.group(1)
-        poi_idx = spec.prefab_to_poi_idx.get(prefab)
-        is_spawn = prefab in spawn_set
-        if poi_idx is None and not is_spawn:
+        if prefabs is not None and prefab not in prefabs:
             continue
         body, _ = _extract_balanced_braces(text, m.end() - 1)
         idx = 0
@@ -312,14 +329,24 @@ def _parse_entities(
                     wx = float(fm.group(2))
                 elif fm.group(1) == "z":
                     wz = float(fm.group(2))
-            if wx is None or wz is None:
-                continue
-            tx, ty = world_to_tile(wx, wz, width, height)
-            if 0 <= tx < width and 0 <= ty < height:
-                if poi_idx is not None:
-                    poi_rows.append((poi_idx, ty, tx))
-                if is_spawn:
-                    spawn_rows.append((ty, tx))
+            if wx is not None and wz is not None:
+                yield prefab, wx, wz
+
+
+def _parse_entities(
+    text: str, width: int, height: int, spec: ShardSpec
+) -> Tuple[np.ndarray, np.ndarray]:
+    poi_rows: List[Tuple[int, int, int]] = []
+    spawn_rows: List[Tuple[int, int]] = []
+    spawn_set = set(spec.spawn_prefabs)
+    for prefab, wx, wz in entity_positions(text, spec.prefab_to_poi_idx.keys() | spawn_set):
+        tx, ty = world_to_tile(wx, wz, width, height)
+        if 0 <= tx < width and 0 <= ty < height:
+            poi_idx = spec.prefab_to_poi_idx.get(prefab)
+            if poi_idx is not None:
+                poi_rows.append((poi_idx, ty, tx))
+            if prefab in spawn_set:
+                spawn_rows.append((ty, tx))
 
     poi_arr = (
         np.asarray(poi_rows, dtype=np.int16)
@@ -334,9 +361,10 @@ def _parse_entities(
     return poi_arr, spawn_arr
 
 
-def parse_save_file(save_path: str | Path, shard: Optional[str] = None) -> ParsedMap:
-    """Parse a DST Lua save file (`0000000002`) into a `ParsedMap`."""
-    text = Path(save_path).read_text(encoding="utf-8", errors="replace")
+def map_body_and_shard(
+    text: str, save_path: str | Path, shard: Optional[str] = None
+) -> Tuple[str, str]:
+    """Check the world prefab before decoding its native tiles."""
     m_map = _RE_MAP_FN.search(text)
     if not m_map:
         raise ValueError(f"Could not locate map_fn in save file: {save_path}")
@@ -360,8 +388,13 @@ def parse_save_file(save_path: str | Path, shard: Optional[str] = None) -> Parse
                 f"Save file {save_path} has prefab {prefab_name!r} ({detected_shard}), "
                 f"which disagrees with requested shard {expected!r}."
             )
-    shard = detected_shard
+    return map_body, detected_shard
 
+
+def parse_save_file(save_path: str | Path, shard: Optional[str] = None) -> ParsedMap:
+    """Parse a DST Lua save file (`0000000002`) into a `ParsedMap`."""
+    text = Path(save_path).read_text(encoding="utf-8", errors="replace")
+    map_body, shard = map_body_and_shard(text, save_path, shard)
     spec = get_shard_spec(shard)
     width, height, tiles = _parse_tiles(map_body)
     roads = _parse_roads(map_body, width, height)

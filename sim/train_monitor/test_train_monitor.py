@@ -746,6 +746,34 @@ class TrainMonitorTests(unittest.TestCase):
             self.assertIsNotNone(ev_rem.get("checkpoint_relpath"))
             self.assertIsNotNone(ev_rem.get("model_version"))
 
+    def test_guardian_replays_require_the_worldgen_validation_bank(self):
+        caves = self.root / "val.bin"
+        caves.write_bytes(b"DSTCA001")
+        path = self.root / "val.json"
+        jm = ReplayJobManager(self.store, val_bank=caves, guardian_val_bank=path)
+        args = dict(ckpt_sha="a"*64, max_steps=900, shard="caves", with_critic=False)
+        try:
+            self.assertEqual(jm._bank_for("caves_survival"), caves.resolve())
+            with self.assertRaises(FileNotFoundError):
+                jm._bank_for("ancient_guardian")
+            path.write_bytes(caves.read_bytes())
+            with self.assertRaisesRegex(ValueError, "guardian_arenas"):
+                jm._bank_for("ancient_guardian")
+            bank = {"schema": "dst_guardian_rooms_v2", "split": "train", "rooms": [{}]}
+            path.write_text(json.dumps(bank))
+            with self.assertRaisesRegex(ValueError, "Guardian val"):
+                jm._bank_for("ancient_guardian")
+            bank["split"] = "val"
+            path.write_text(json.dumps(bank))
+            self.assertEqual(jm._bank_for("ancient_guardian"), path.resolve())
+            first = jm._cache_dir_name(scenario="ancient_guardian", **args)
+            caves.write_bytes(b"changed")
+            self.assertEqual(first, jm._cache_dir_name(scenario="ancient_guardian", **args))
+            path.write_text(json.dumps(bank, indent=2))
+            self.assertNotEqual(first, jm._cache_dir_name(scenario="ancient_guardian", **args))
+        finally:
+            jm.shutdown()
+
     def test_f019_f024_f029_replay_cache_scenario_validation_and_viewer_staging(self):
         rid = self.store.upsert_run(experiment="exp-cache", run_key="r_cache")["run_id"]
         self.store.store_artifact(rid, "checkpoints/best.pt", b"WEIGHTS_V1")
@@ -756,16 +784,16 @@ class TrainMonitorTests(unittest.TestCase):
         val_f.write_bytes(b"VB_1111")
         jm = ReplayJobManager(self.store, scripts_zip=scripts_f, val_bank=val_f)
         try:
-            k1 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="overworld", with_critic=True)
-            k2 = jm._cache_dir_name(ckpt_sha="b" * 64, max_steps=675, shard="overworld", with_critic=True)
-            k3 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=1350, shard="overworld", with_critic=True)
-            k4 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="caves", with_critic=True)
+            k1 = jm._cache_dir_name(scenario="spider_combat", ckpt_sha="a" * 64, max_steps=675, shard="overworld", with_critic=True)
+            k2 = jm._cache_dir_name(scenario="spider_combat", ckpt_sha="b" * 64, max_steps=675, shard="overworld", with_critic=True)
+            k3 = jm._cache_dir_name(scenario="spider_combat", ckpt_sha="a" * 64, max_steps=1350, shard="overworld", with_critic=True)
+            k4 = jm._cache_dir_name(scenario="spider_combat", ckpt_sha="a" * 64, max_steps=675, shard="caves", with_critic=True)
             self.assertEqual(len({k1, k2, k3, k4}), 4)
             st_s = scripts_f.stat()
             scripts_f.write_bytes(b"PK_2222")
             import os as _os
             _os.utime(scripts_f, ns=(st_s.st_atime_ns, st_s.st_mtime_ns))
-            k5 = jm._cache_dir_name(ckpt_sha="a" * 64, max_steps=675, shard="overworld", with_critic=True)
+            k5 = jm._cache_dir_name(scenario="spider_combat", ckpt_sha="a" * 64, max_steps=675, shard="overworld", with_critic=True)
             self.assertNotEqual(k1, k5)
             # F-024: Path-like or unknown scenario names are rejected before queueing or cleanup!
             for bad_scen in ("../../escape", "ow_s1_spider/evil", "not_a_real_scenario"):

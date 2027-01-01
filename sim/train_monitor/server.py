@@ -794,6 +794,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--scripts-zip", type=Path, default=Path(".local/scripts.zip"))
     parser.add_argument("--data-dir", type=Path, default=Path(".local/dst_data"))
     parser.add_argument("--val-bank", type=Path, default=Path(".local/combat_arenas/val.bin"))
+    parser.add_argument("--guardian-val-bank", type=Path, default=Path(".local/guardian/val.json"),
+                        help="Worldgen Guardian validation rooms from map_model.guardian_arenas")
     parser.add_argument("--token-file", type=Path, default=None)
     parser.add_argument("--mlflow-port", type=int, default=DEFAULT_MLFLOW_PORT)
     parser.add_argument("--start-mlflow", action="store_true", help="Also run MLflow UI on --ui-host:--mlflow-port")
@@ -814,6 +816,7 @@ def main(argv: list[str] | None = None) -> None:
         scripts_zip=args.scripts_zip,
         data_dir=args.data_dir if args.data_dir.is_dir() else None,
         val_bank=args.val_bank if args.val_bank.is_file() else None,
+        guardian_val_bank=args.guardian_val_bank,
     )
 
     import socket

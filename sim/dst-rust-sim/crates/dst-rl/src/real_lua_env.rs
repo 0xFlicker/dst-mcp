@@ -27,6 +27,7 @@ use crate::{
     TaskMode, ZeroCheatView,
 };
 
+mod guardian;
 mod record;
 mod roster;
 pub use record::RecordPolicy;
@@ -134,6 +135,7 @@ pub struct RealLuaAssets {
     scripts: Arc<ScriptsArchive>,
     anims: Arc<AnimCatalog>,
     bank: Option<Arc<CombatArenaBank>>,
+    guardian: Option<guardian::Bank>,
     arena_indices: HashMap<Scenario, Vec<usize>>,
     shard: ShardKind,
     mix: Vec<Scenario>,
@@ -156,9 +158,10 @@ impl RealLuaAssets {
             shard,
         )?;
         let mut arena_indices = HashMap::new();
-        let bank = if let Some(path) = &options.arena_bank_path {
+        let scenarios = lane_scenarios.as_deref().unwrap_or(&mix);
+        let bank_path = if let Some(path) = &options.arena_bank_path {
             let path = Path::new(path);
-            if path.file_name().is_some_and(|name| name == "test.bin") {
+            if path.file_stem().is_some_and(|name| name == "test") {
                 return Err(RlError::Pool(
                     "held-out bank cannot be used for training".into(),
                 ));
@@ -166,11 +169,30 @@ impl RealLuaAssets {
             let path = path
                 .canonicalize()
                 .map_err(|error| RlError::io(path, error))?;
-            if path.file_name().is_some_and(|name| name == "test.bin") {
+            if path.file_stem().is_some_and(|name| name == "test") {
                 return Err(RlError::Pool(
                     "held-out bank cannot be used for training".into(),
                 ));
             }
+            Some(path)
+        } else {
+            None
+        };
+        let mut guardian = None;
+        let bank = if scenarios.contains(&Scenario::AncientGuardian) {
+            if scenarios.iter().any(|s| *s != Scenario::AncientGuardian) {
+                return Err(RlError::Pool(
+                    "ancient_guardian needs its own worldgen arena pool".into(),
+                ));
+            }
+            let path = bank_path.as_deref().ok_or_else(|| {
+                RlError::Pool(
+                    "ancient_guardian requires arena_bank_path from map_model.guardian_arenas".into(),
+                )
+            })?;
+            guardian = Some(guardian::Bank::open(path)?);
+            None
+        } else if let Some(path) = bank_path {
             let bank = CombatArenaBank::open(&path)?;
             if bank.split > 1 {
                 return Err(RlError::Pool("expected train or validation bank".into()));
@@ -247,6 +269,7 @@ impl RealLuaAssets {
             scripts,
             anims,
             bank,
+            guardian,
             arena_indices,
             shard,
             mix,
@@ -1900,7 +1923,24 @@ local function mob(state, index)
     elseif prefab == "spider_spitter" then
         LoadPrefabFile("spider_web_spit")
     end
-    local m = put(spec)
+    local m
+    if state.plan.guardian and prefab == "minotaur" then
+        -- Use the actual worldgen spawner. Its post-load pass gives the boss
+        -- the home point needed for native falling obstacles on charge impacts.
+        local spawner = put({"minotaur_spawner", spec[2], spec[3]})
+        spawner:OnLoadPostPass()
+        m = assert(spawner.components.objectspawner.objects[1], "missing Guardian")
+        assert(m.spawnlocation, "Guardian spawned without a home point")
+
+        -- Scope the cave network's quaker to the episode so delayed drops and
+        -- listeners retire with the room, even on a mid-quake reset.
+        local net = CreateEntity("cave_network")
+        net.entity:AddNetwork()
+        net:AddTag("CLASSIFIED")
+        net:AddComponent("quaker")
+    else
+        m = put(spec)
+    end
     local stance, is_goal, is_bystander, modifier = spec[4], spec[5], spec[6], spec[7]
     if modifier == "werepig" and m.components.werebeast then
         m.components.werebeast:SetWere(180)
@@ -2504,6 +2544,7 @@ pub struct RealLuaEnv {
     player: Guid,
     scenario: Scenario,
     archetype: u8,
+    guardian_room_id: Option<String>,
     task: TaskConditioning,
     target_guids: Vec<Guid>,
     crisis_switch: Option<(CrisisSwitch, [f32; 2])>,
@@ -2607,6 +2648,7 @@ impl RealLuaEnv {
             player: Guid(0),
             scenario: Scenario::SpiderCombat,
             archetype: 0,
+            guardian_room_id: None,
             task: TaskConditioning::default(),
             target_guids: Vec::new(),
             crisis_switch: None,
@@ -2664,9 +2706,20 @@ impl RealLuaEnv {
         let mut plan = EpisodePlan::sample(self.scenario, self.assets.shard, &mut rng);
         let latency = episode_latency(&self.assets.options, &mut rng);
         let base_angle = rng.next_f32() * std::f32::consts::TAU;
-        let (mut world, avoid_layout) =
-            self.assets
-                .select_geometry(seed, &mut rng, self.scenario, &plan, base_angle)?;
+        let room = if self.scenario == Scenario::AncientGuardian {
+            let bank = self.assets.guardian.as_ref().ok_or_else(|| {
+                RlError::Pool("missing Guardian worldgen rooms".into())
+            })?;
+            Some(bank.choose(&mut rng))
+        } else {
+            None
+        };
+        self.guardian_room_id = room.map(|r| r.id.clone());
+        let (mut world, avoid_layout) = if let Some(room) = room {
+            (room.world(base_angle)?, None)
+        } else {
+            self.assets.select_geometry(seed, &mut rng, self.scenario, &plan, base_angle)?
+        };
         self.archetype = world.arena_archetype.unwrap_or(0) as u8;
         self.task = TaskConditioning {
             mode: plan.mode,
@@ -2723,6 +2776,9 @@ impl RealLuaEnv {
             avoid_layout,
         )?;
         setup.set("guardian", self.reward_cfg.guardian)?;
+        if let Some(room) = room {
+            room.populate(self.sim.host().lua(), &setup)?;
+        }
         // Lua Update/StaticUpdate and the schedulers own monotonic tick
         // cursors. Reset the world and episode clocks, never rewind those
         // private cursors (which would freeze updates until they caught up).
@@ -2776,6 +2832,9 @@ impl RealLuaEnv {
                     .into_iter()
                     .map(|spec| install_obstacle(&mut st, spec)),
             );
+        }
+        if self.guardian_room_id.is_some() {
+            dst_sim::bootstrap::sync_topology_to_lua(self.sim.host())?;
         }
         let (player, wake, state, targets): (u32, Vec<u32>, Table, Vec<u32>) =
             self.setup.call(setup)?;
@@ -3138,7 +3197,13 @@ mod tests {
             obs_delay_ticks: Some(0),
             ..Default::default()
         };
-        Some(RealLuaAssets::new(config, scripts.clone()).unwrap())
+        let mut shared = RealLuaAssets::new(config, scripts.clone()).unwrap();
+        // Roster tests replace the mix after construction, including the
+        // Guardian-only pool. Exercise the same typed room path in those tests.
+        if shard == ShardKind::Caves {
+            Arc::get_mut(&mut shared).unwrap().guardian = Some(guardian::test_bank());
+        }
+        Some(shared)
     }
 
     fn check(env: &RealLuaEnv) {
@@ -4400,6 +4465,94 @@ mod tests {
     }
 
     #[test]
+    fn guardian_cavein_falls_lands_and_clears_on_reset() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::AncientGuardian];
+        let mut env = RealLuaEnv::new(assets, 0).unwrap();
+        let trigger: Function = env.sim.host().lua().load(r#"
+            return function(s)
+                local boss = s.mobs[1].ent
+                boss:StopBrain()
+                boss.components.combat:DropTarget()
+                boss:startobstacledrop()
+                TheWorld:PushEvent("ms_miniquake", {target=boss, rad=20, num=20, duration=2.5})
+            end
+        "#).eval().unwrap();
+        let counts: Function = env.sim.host().lua().load(r#"
+            return function()
+                local falling, landed, debris = 0, 0, 0
+                for _, obj in pairs(Ents) do
+                    if obj.prefab == "ruins_cavein_obstacle" then
+                        local _, y = obj.Transform:GetWorldPosition()
+                        if y > 0.2 and obj.shadow and obj.shadow:IsValid() then
+                            falling = falling + 1
+                        elseif y == 0 and obj:HasTag("charge_barrier") and not obj.shadow then
+                            landed = landed + 1
+                        end
+                    elseif obj.shadow and obj.shadow.prefab == "warningshadow" then
+                        debris = debris + 1
+                    end
+                end
+                return falling, landed, debris
+            end
+        "#).eval().unwrap();
+        trigger.call::<()>(&env.state).unwrap();
+        let mut saw = [false; 3];
+        for _ in 0..100 {
+            assert!(!env.step(NativeAction::default()).unwrap().1);
+            let (air, ground, debris): (i32, i32, i32) = counts.call(()).unwrap();
+            saw[0] |= air > 0;
+            saw[1] |= ground >= 3;
+            saw[2] |= debris > 0;
+        }
+        assert_eq!(saw, [true; 3]);
+        trigger.call::<()>(&env.state).unwrap();
+        env.reset(Some(193)).unwrap();
+        for _ in 0..50 {
+            assert!(!env.step(NativeAction::default()).unwrap().1);
+            assert_eq!(counts.call::<(i32, i32, i32)>(()).unwrap(), (0, 0, 0));
+        }
+    }
+
+    #[test]
+    fn guardian_world_has_live_charge_barriers_and_destructible_walls() {
+        let Some(mut assets) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut assets).unwrap().mix = vec![Scenario::AncientGuardian];
+        let env = RealLuaEnv::new(assets, 0).unwrap();
+        assert_eq!(env.guardian_room_id, Some("a".repeat(64)));
+        env.sim.host().lua().load(r#"
+            local s = ...
+            local boss = s.mobs[1].ent
+            assert(boss.spawnlocation.x == 2 and boss.spawnlocation.z == 2)
+            assert(TheWorld.Map:CanPointHaveQuaker(2, 0, 2))
+            local walls, broken, pillars, wall = 0, 0, 0
+            local found = false
+            for _, obj in pairs(Ents) do
+                assert(obj.prefab ~= "rabbithouse")
+                if obj.prefab == "pillar_ruins" then
+                    local x, _, z = obj.Transform:GetWorldPosition()
+                    found = found or (x == -11.25 and z == 11)
+                    assert(obj:HasTag("charge_barrier"))
+                    pillars = pillars + 1
+                elseif obj.prefab == "wall_ruins" then
+                    walls, wall = walls + 1, obj
+                elseif obj.prefab == "brokenwall_ruins" then
+                    broken = broken + 1
+                end
+            end
+            assert(found and pillars == 4 and walls == 7 and broken == 6,
+                string.format("found %d pillars, %d intact, %d broken", pillars, walls, broken))
+            -- The wall's onfinish loads collapse_small via structure_collapse_fx.
+            wall.components.workable:Destroy(boss)
+            assert(not wall:IsValid() or not wall.components.workable:CanBeWorked())
+        "#).call::<()>(&env.state).unwrap();
+    }
+
+    #[test]
     fn guardian_counters_require_a_clean_strike_after_a_resolved_miss() {
         let Some(mut assets) = assets(ShardKind::Caves) else {
             return;
@@ -4606,6 +4759,10 @@ mod tests {
         };
         for &s in BASE.iter().chain(OVERWORLD).chain(CAVES) {
             let ids = accepted(s);
+            if s == AncientGuardian {
+                assert!(ids.is_empty(), "generic habitat accepted for Guardian");
+                continue;
+            }
             assert!(!ids.is_empty(), "{s:?}");
             for id in ids {
                 assert!(id <= 14, "{s:?} accepted unknown archetype {id}");

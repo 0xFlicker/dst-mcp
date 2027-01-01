@@ -136,6 +136,10 @@ impl RecordPolicy {
         let scripts = Arc::new(ScriptsArchive::load_zip(&self.scripts_zip)?);
         let assets = RealLuaAssets::new(options, scripts)?;
         let mut env = RealLuaEnv::new(assets, 0)?;
+        // Validation resets the constructed lane before taking the first
+        // action. Mirror that lifecycle here: on a cold spawn, creating
+        // Wilson changes the timing of perishable inventory updates.
+        env.reset(Some(self.seed))?;
         if env.ticks_per_step() != 2 {
             return Err("record-policy requires exactly two ticks per step".into());
         }
@@ -146,12 +150,13 @@ impl RecordPolicy {
             label: self.scenario.clone(),
             scenario_id: self.scenario.clone(),
             seed: self.seed,
-            world_source: if env.assets.bank.is_some() {
-                "DSTCA001"
+            world_source: if let Some(id) = &env.guardian_room_id {
+                format!("dst_guardian_rooms_v2:{id}")
+            } else if env.assets.bank.is_some() {
+                "DSTCA001".into()
             } else {
-                "synthetic"
-            }
-            .into(),
+                "synthetic".into()
+            },
             arena_archetype: Some(env.archetype.to_string()),
             shard: shard_to_replay(env.assets.shard),
             checkpoint_step: self.checkpoint_step,
@@ -283,6 +288,60 @@ impl RecordPolicy {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guardian_record_requires_a_room_and_preserves_its_layout() {
+        let Some(zip) = std::env::var_os("DST_SCRIPTS_ZIP") else {
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("guardian-room-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("fight.dstreplay");
+        let bank = dir.join("rooms.json");
+        let policy = |bank: Option<&Path>| RecordPolicy {
+            scenario: "ancient_guardian".into(),
+            shard: Some("caves".into()),
+            seed: 193,
+            max_steps: 1,
+            scripts_zip: zip.clone().into(),
+            data_dir: None,
+            arena_bank: bank.map(|p| p.to_string_lossy().into_owned()),
+            rtt_mean_ms: 55.,
+            rtt_jitter_ms: 25.,
+            torch_toss_skill: None,
+            replay: path.clone(),
+            policy_name: "test".into(),
+            checkpoint_step: None,
+        };
+        for bad in [None, Some(dir.join("test.json")), Some(bank.clone())] {
+            std::fs::write(&bank, b"DSTCA001").unwrap();
+            let err = policy(bad.as_deref()).record(&b""[..], Vec::new()).unwrap_err();
+            let why = err.to_string();
+            assert!(why.contains("Guardian") || why.contains("guardian") || why.contains("held-out"), "{why}");
+            assert!(!path.exists());
+        }
+        std::fs::write(&bank, serde_json::to_vec(&guardian::test_bank()).unwrap()).unwrap();
+        let idle = json!({"move_dir":0,"verb":0,"arg1":0,"arg2":0,"entropy":0,"log_prob":0,
+                           "move_probs":vec![0.;9],"verb_probs":vec![0.;9]});
+        let mut replies = Vec::new();
+        policy(Some(&bank))
+            .record(format!("{idle}\n").as_bytes(), &mut replies)
+            .unwrap();
+        let mut replay = ReplayReader::open(&path).unwrap();
+        assert_eq!(replay.meta().world_source, format!("dst_guardian_rooms_v2:{}", "a".repeat(64)));
+        let first = replay.frame_at(0).unwrap();
+        let count = |name: &str| first.entities.iter().filter(|e| e.prefab == name).count();
+        assert_eq!((count("minotaur"), count("pillar_ruins"), count("rabbithouse")), (1, 4, 0));
+        assert_eq!((count("wall_ruins"), count("brokenwall_ruins")), (7, 6));
+        let boss = first.entities.iter().find(|e| e.prefab == "minotaur").unwrap();
+        assert_eq!((boss.pos.x, boss.pos.z), (2., 2.));
+        assert!(!String::from_utf8(replies).unwrap().contains("dst_guardian_rooms"));
+        drop(replay);
+        std::fs::remove_file(path.with_extension("rl.jsonl")).unwrap();
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_file(bank).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
 
     #[test]
     fn caves_scavenge_records_matching_identity_and_lantern_light() {

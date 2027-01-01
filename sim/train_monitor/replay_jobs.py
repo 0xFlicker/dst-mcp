@@ -248,12 +248,14 @@ class ReplayJobManager:
         scripts_zip: Path | None = None,
         data_dir: Path | None = None,
         val_bank: Path | None = None,
+        guardian_val_bank: Path | None = None,
         max_workers: int = 2,
     ):
         self.store = store
         self.scripts_zip = Path(scripts_zip).expanduser().resolve() if scripts_zip else (REPO_ROOT / ".local" / "scripts.zip")
         self.data_dir = Path(data_dir).expanduser().resolve() if data_dir else None
         self.val_bank = Path(val_bank).expanduser().resolve() if val_bank else (REPO_ROOT / ".local" / "combat_arenas" / "val.bin")
+        self.guardian_val_bank = (guardian_val_bank or REPO_ROOT / ".local" / "guardian" / "val.json").expanduser().resolve()
         self._pool = ThreadPoolExecutor(max_workers=max(1, max_workers), thread_name_prefix="dst-replay-job")
         self._lock = threading.RLock()
         self._jobs: dict[str, dict[str, Any]] = {}
@@ -279,6 +281,13 @@ class ReplayJobManager:
         self.store.publish_event("replay_job", snap)
         return snap
 
+    def _bank_for(self, scenario: str) -> Path:
+        if scenario == "ancient_guardian":
+            from sim.native_train.env import check_guardian_bank
+            check_guardian_bank(self.guardian_val_bank, "val")
+            return self.guardian_val_bank
+        return self.val_bank
+
     def _cache_identity(
         self,
         *,
@@ -286,13 +295,14 @@ class ReplayJobManager:
         max_steps: int,
         shard: str | None,
         with_critic: bool,
+        bank: Path,
     ) -> dict[str, Any]:
         return {
             "ckpt_sha": ckpt_sha,
             "max_steps": int(max_steps),
             "shard": shard or "auto",
             "with_critic": bool(with_critic),
-            "val_bank": sha256_file(self.val_bank, use_cache=False) if self.val_bank and self.val_bank.is_file() else None,
+            "val_bank": sha256_file(bank, use_cache=False) if bank.is_file() else None,
             "scripts": sha256_file(self.scripts_zip, use_cache=False) if self.scripts_zip.is_file() else None,
         }
 
@@ -308,9 +318,11 @@ class ReplayJobManager:
         max_steps: int,
         shard: str | None,
         with_critic: bool,
+        scenario: str,
     ) -> str:
         # Content-addressed key covers weights SHA-256 and every parameter that changes output.
-        identity = self._cache_identity(ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic)
+        identity = self._cache_identity(ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard,
+                                        with_critic=with_critic, bank=self._bank_for(scenario))
         return self._cache_dir_from_identity(ckpt_sha, identity)
 
     def _cache_meta_matches(self, expected: Path, identity: dict[str, Any]) -> bool:
@@ -342,6 +354,7 @@ class ReplayJobManager:
         ckpt_src = self.store.resolve_checkpoint_file(run_id, checkpoint_ref)
         if not self.scripts_zip.is_file():
             raise FileNotFoundError(f"scripts.zip not found at {self.scripts_zip}")
+        bank = self._bank_for(scenario)
         art = self.store.run_artifact_dir(run_id)
 
         # Pin the exact checkpoint bytes BEFORE hashing or spawning the recorder so best.pt replacement cannot race.
@@ -353,7 +366,7 @@ class ReplayJobManager:
                 raise FileNotFoundError(f"cannot hash pinned checkpoint {ckpt_src}")
 
             identity = self._cache_identity(
-                ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic
+                ckpt_sha=ckpt_sha, max_steps=max_steps, shard=shard, with_critic=with_critic, bank=bank
             )
             cache_dir = self._cache_dir_from_identity(ckpt_sha, identity)
             # Hub-owned reserved generated namespace (blocked from remote generic artifact uploads).
@@ -406,8 +419,8 @@ class ReplayJobManager:
                 cmd.extend(["--shard", shard])
             if self.data_dir and self.data_dir.is_dir():
                 cmd.extend(["--data-dir", str(self.data_dir)])
-            if self.val_bank and self.val_bank.is_file():
-                cmd.extend(["--arena-bank", str(self.val_bank)])
+            if bank.is_file():
+                cmd.extend(["--arena-bank", str(bank)])
             if with_critic:
                 cmd.append("--critic")
 

@@ -153,6 +153,8 @@ def main(argv=None):
     scenarios = [name.strip() for name in args.scenarios.split(",")]
     if len(set(scenarios)) != len(scenarios) or not all(s.isidentifier() for s in scenarios):
         parser.error("expected distinct comma-separated scenario names")
+    if "ancient_guardian" in scenarios and (len(scenarios) != 1 or not args.arena_bank):
+        parser.error("record ancient_guardian alone with --arena-bank from map_model.guardian_arenas")
     model, state = load_checkpoint(args.checkpoint, args.device, load_critic=args.critic)
     model.eval()
     args.out_dir.mkdir(parents=True, exist_ok=True)
