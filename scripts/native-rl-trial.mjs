@@ -1031,7 +1031,7 @@ export async function executeLiveTrialCase({
   pollIntervalMs = 500,
   resetPolicy = async (body = {}) => fetchJson(`${policyBase}/reset`, { method: 'POST', body }),
 }) {
-  const obs0 = await callTool('dst_observe');
+  const obs0 = await callTool('dst_observe', { raw: true });
   const { targetIds, encounterTargetIds } = verifyLiveScenarioPreconditions(obs0, scenario);
 
   const runId = `nrl_${scenario.name}_${stamp}`.slice(0, 80);
@@ -1062,7 +1062,7 @@ export async function executeLiveTrialCase({
 
     while (Date.now() - startedAt < (timeoutSec + 5) * 1000) {
       await new Promise(r => setTimeout(r, pollIntervalMs));
-      lastObs = await callTool('dst_observe');
+      lastObs = await callTool('dst_observe', { raw: true });
       const nrl = lastObs.observation?.native_rl;
       if (lastObs.lifecycle !== 'in_game') {
         outcome = lastObs.lifecycle === 'ghost' ? 'death' : `lifecycle_${lastObs.lifecycle}`;
@@ -1123,6 +1123,26 @@ export async function executeLiveTrialCase({
     }
     if (armed?.activation_id) {
       await resetPolicy({ session: obs0.session, activation_id: armed.activation_id }).catch(() => {});
+    }
+  }
+
+  // When the loop exits before the client's next exchange heartbeat delivers last_receipt
+  // (e.g., victory, timeout, death), briefly poll dst_observe({ raw: true }) after disarming
+  // so the activation-matched receipt is reliably captured.
+  if (
+    armed?.activation_id
+    && disarmError === null
+    && lastObs.observation?.native_rl?.last_receipt?.activation_id !== armed.activation_id
+  ) {
+    const receiptDelayMs = Math.min(pollIntervalMs, 250);
+    for (let attempt = 0; attempt < 4; attempt++) {
+      await new Promise(r => setTimeout(r, receiptDelayMs));
+      const polled = await callTool('dst_observe', { raw: true }).catch(() => null);
+      if (!polled) continue;
+      lastObs = polled;
+      if (polled.observation?.native_rl?.last_receipt?.activation_id === armed.activation_id) {
+        break;
+      }
     }
   }
 

@@ -4617,6 +4617,7 @@ do
             G = G, session = session, now = now, lifecycle = lifecycle,
             report_error = report_error, stop_player = stop_player,
             native_rl = native_rl, combat_rl = combat_rl, rl_policy = rl_policy,
+            catalog = CAT,
             http_url_valid = rl_http_url_valid,
             http_default_url = rl_http_default_url,
             http_post_act = rl_http_post_act,

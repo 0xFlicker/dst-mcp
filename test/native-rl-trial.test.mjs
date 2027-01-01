@@ -489,12 +489,40 @@ test('live scenario verifier enforces shard, checkpoint, Guardian designation, a
   assert.equal(trialOut.charlie_hits, null);
 
   // Victory detection: designated Ancient Guardian dies while Wilson stays alive -> outcome === 'victory'!
+  // Also assert every dst_observe call passes { raw: true } and verify post-disarm receipt capture!
   let obsWin = 0;
+  let winDisarmed = false;
+  const winObserveArgs = [];
   const winDisarms = [];
   const victoryCallTool = async (name, args) => {
     if (name === 'dst_observe') {
+      winObserveArgs.push(args);
       obsWin += 1;
       if (obsWin === 1) return agObsBase;
+      if (winDisarmed) {
+        return {
+          ...agObsBase,
+          observation: {
+            ...agObsBase.observation,
+            mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+            native_rl: {
+              active: false,
+              activation_id: 'act-ag-win',
+              last_receipt: {
+                seq: 1,
+                activation_id: 'act-ag-win',
+                handoff_reason: 'disarmed_by_bridge',
+                steps: 42,
+                actions_dispatched: 45,
+                hits_taken: 0,
+                damage_taken: 0,
+                charlie_hits: null,
+                charlie_telemetry_available: false,
+              },
+            },
+          },
+        };
+      }
       return {
         ...agObsBase,
         observation: {
@@ -516,6 +544,7 @@ test('live scenario verifier enforces shard, checkpoint, Guardian designation, a
       return { active: true, activation_id: 'act-ag-win' };
     }
     if (name === 'dst_native_rl_mode' && args.active === false) {
+      winDisarmed = true;
       winDisarms.push(args);
     }
     return { ok: true };
@@ -535,6 +564,13 @@ test('live scenario verifier enforces shard, checkpoint, Guardian designation, a
   assert.equal(winOut.outcome, 'victory', 'Guardian kill while Wilson lives must report victory, not timeout');
   assert.equal(winDisarms.length, 1);
   assert.equal(winDisarms[0].expected_activation_id, 'act-ag-win');
+  assert.ok(winObserveArgs.length >= 3, 'must poll dst_observe before, during, and after disarm for receipt');
+  for (const a of winObserveArgs) {
+    assert.deepEqual(a, { raw: true }, 'every dst_observe call in executeLiveTrialCase must pass { raw: true }');
+  }
+  assert.equal(winOut.receipt_matched, true, 'post-disarm receipt poll must capture activation-matched last_receipt');
+  assert.equal(winOut.steps, 42);
+  assert.equal(winOut.actions_dispatched, 45);
 
   // Disappearance without confirmed death evidence MUST NOT score victory (must time out instead)!
   let obsVanish = 0;
@@ -705,6 +741,14 @@ local world_is_cave = false
 GLOBAL = {
   pcall = pcall, pairs = pairs, ipairs = ipairs, type = type,
   tostring = tostring, tonumber = tonumber, math = math, table = table,
+  -- Installed preparedfoods disagrees with catalog_data.lua on meatballs sanity (12 vs 5);
+  -- preparedfoods MUST take precedence over compatibility catalog!
+  require = function(name)
+    if name == "preparedfoods" then
+      return { meatballs = { health = 3.0, hunger = 62.5, sanity = 12.0 } }
+    end
+    error("unexpected require: " .. tostring(name))
+  end,
   walltime = function() return sim_t end,
   EQUIPSLOTS = { HANDS = "hands", HEAD = "head", BODY = "body" },
   ACTIONS = { ATTACK = { code = 1, id = "ATTACK" } },
@@ -803,6 +847,218 @@ assert(#http_reqs == 3, "timed-out activation must not send another /act")
 http_reqs[3].cb("{}", true, 200)
 assert(#rpcs == 0, "late reply after http_timeout disarm must not dispatch RPC")
 assert(native_rl.step == 0, "late reply must not advance step count")
+return "OK"
+`;
+    const rc = lauxlib.luaL_dostring(L, to_luastring(script));
+    assert.equal(rc, lua.LUA_OK, rc === lua.LUA_OK ? undefined : to_jsstring(lua.lua_tolstring(L, -1)));
+  } finally {
+    lua.lua_close(L);
+  }
+});
+
+test('native_rl_host.lua populates zero-cheat item stats (weapon/armor/speed/food staleness) and dispatches backpack EAT & EQUIP RPCs', async () => {
+  const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  try {
+    const catalogSource = await readFile(join(REPO_ROOT, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8');
+    const hostSource = await readFile(join(REPO_ROOT, 'mod/scripts/dst_mcp/native_rl_host.lua'), 'utf8');
+    lua.lua_pushstring(L, to_luastring(catalogSource));
+    lua.lua_setglobal(L, to_luastring('CATALOG_SRC'));
+    lua.lua_pushstring(L, to_luastring(hostSource));
+    lua.lua_setglobal(L, to_luastring('HOST_SRC'));
+    const script = `
+local rpcs = {}
+local function make_item(opts)
+  local tags = {}
+  for _, tg in ipairs(opts.tags or {}) do tags[tg] = true end
+  local cls = {}
+  if opts.percentused ~= nil then
+    cls.percentused = { value = function() return opts.percentused end }
+  end
+  if opts.perish ~= nil then
+    cls.perish = { value = function() return opts.perish end }
+  end
+  local eq = nil
+  if opts.equip_slot then
+    eq = {
+      EquipSlot = function() return opts.equip_slot end,
+      ShouldPreventUnequipping = function() return false end,
+      IsRestricted = function() return false end,
+    }
+  end
+  return {
+    GUID = opts.guid,
+    prefab = opts.prefab,
+    IsValid = function() return true end,
+    HasTag = function(_, tg) return tags[tg] == true end,
+    replica = {
+      inventoryitem = { classified = cls },
+      equippable = eq,
+      stackable = opts.count and { StackSize = function() return opts.count end, MaxSize = function() return 40 end } or nil,
+      container = opts.container,
+    },
+  }
+end
+
+local hambat_fresh = make_item({ guid = 101, prefab = "hambat", equip_slot = "hands", perish = 62, percentused = 255 })
+local hambat_half = make_item({ guid = 102, prefab = "hambat", equip_slot = "hands", perish = 31, percentused = 255 })
+local spear = make_item({ guid = 103, prefab = "spear", equip_slot = "hands", percentused = 100 })
+local shovel = make_item({ guid = 104, prefab = "shovel", equip_slot = "hands", percentused = 100, tags = {"DIG_tool"} })
+local footballhat = make_item({ guid = 105, prefab = "footballhat", equip_slot = "head", percentused = 100 })
+local cane = make_item({ guid = 106, prefab = "cane", equip_slot = "hands" })
+local lantern = make_item({ guid = 107, prefab = "lantern", equip_slot = "hands", percentused = 90 })
+local blue_fresh = make_item({ guid = 201, prefab = "blue_cap", count = 5, perish = 33, percentused = 255, tags = {"edible_VEGGIE", "fresh"} })
+local blue_stale = make_item({ guid = 202, prefab = "blue_cap", count = 3, perish = 25, percentused = 255, tags = {"edible_VEGGIE"} })
+local blue_spoiled = make_item({ guid = 203, prefab = "blue_cap", count = 1, perish = 10, percentused = 255, tags = {"edible_VEGGIE", "spoiled"} })
+local blue_cooked = make_item({ guid = 204, prefab = "blue_cap_cooked", count = 2, perish = 60, percentused = 255, tags = {"edible_VEGGIE", "fresh"} })
+local meatballs = make_item({ guid = 205, prefab = "meatballs", count = 1, perish = 62, percentused = 255, tags = {"edible_MEAT", "fresh"} })
+local bp_blue = make_item({ guid = 301, prefab = "blue_cap", count = 4, perish = 45, percentused = 255, tags = {"edible_VEGGIE", "fresh"} })
+local bp_hambat = make_item({ guid = 302, prefab = "hambat", equip_slot = "hands", perish = 50, percentused = 255 })
+
+local backpack_container = {
+  GetItems = function() return { [1] = bp_blue, [2] = bp_hambat } end,
+  GetNumSlots = function() return 8 end,
+}
+local backpack = make_item({ guid = 108, prefab = "backpack", equip_slot = "body", container = backpack_container })
+
+local main_items = {
+  [1] = hambat_half,
+  [2] = spear,
+  [3] = shovel,
+  [4] = cane,
+  [5] = lantern,
+  [6] = blue_fresh,
+  [7] = blue_stale,
+  [8] = blue_spoiled,
+  [9] = blue_cooked,
+  [10] = meatballs,
+}
+local equipped = { hands = hambat_fresh, head = footballhat, body = backpack }
+local player = {
+  GUID = 1, prefab = "wilson",
+  Transform = { GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end },
+  IsValid = function() return true end,
+  HasTag = function() return false end,
+  LightWatcher = { IsInLight = function() return true end, GetLightValue = function() return 1 end },
+  components = { playercontroller = { locomotor = nil } },
+  replica = {
+    health = { GetCurrent = function() return 100 end, Max = function() return 150 end },
+    hunger = { GetCurrent = function() return 100 end, Max = function() return 150 end },
+    sanity = { GetCurrent = function() return 150 end, Max = function() return 200 end },
+    inventory = {
+      GetEquippedItem = function(_, slot) return equipped[slot] end,
+      GetItems = function() return main_items end,
+      GetNumSlots = function() return 15 end,
+      GetOverflowContainer = function() return backpack_container end,
+    },
+  },
+}
+
+local ents_by_guid = { [1] = player }
+for _, it in ipairs({
+  hambat_fresh, hambat_half, spear, shovel, footballhat, cane, lantern,
+  blue_fresh, blue_stale, blue_spoiled, blue_cooked, meatballs, bp_blue, bp_hambat, backpack
+}) do
+  ents_by_guid[it.GUID] = it
+end
+
+GLOBAL = {
+  pcall = pcall, pairs = pairs, ipairs = ipairs, type = type,
+  tostring = tostring, tonumber = tonumber, math = math, table = table,
+  -- Installed preparedfoods disagrees with catalog_data.lua on meatballs sanity (12 vs 5);
+  -- preparedfoods MUST take precedence over compatibility catalog!
+  require = function(name)
+    if name == "preparedfoods" then
+      return { meatballs = { health = 3.0, hunger = 62.5, sanity = 12.0 } }
+    end
+    error("unexpected require: " .. tostring(name))
+  end,
+  walltime = function() return 0 end,
+  EQUIPSLOTS = { HANDS = "hands", HEAD = "head", BODY = "body" },
+  TUNING = {
+    HAMBAT_DAMAGE = 59.5, HAMBAT_MIN_DAMAGE_MODIFIER = 0.5,
+    SPEAR_DAMAGE = 34.0, SHOVEL_DAMAGE = 17.0, CANE_DAMAGE = 17.0,
+    ARMOR_FOOTBALLHAT_ABSORPTION = 0.8, CANE_SPEED_MULT = 1.25,
+    HEALING_TINY = 1, HEALING_SMALL = 3, HEALING_MEDSMALL = 8, HEALING_MED = 20, HEALING_MEDLARGE = 30, HEALING_LARGE = 40,
+    CALORIES_TINY = 9.375, CALORIES_SMALL = 12.5, CALORIES_MED = 25,
+    SANITY_TINY = 5, SANITY_SMALL = 10, SANITY_MED = 15,
+    PERISH_MED = 4800, PERISH_FAST = 2880, PERISH_TWO_DAY = 960, PERISH_SUPERSLOW = 19200,
+    PERISH_FRESH = 0.5, PERISH_STALE = 0.2,
+    STALE_FOOD_HEALTH = 1/3, STALE_FOOD_HUNGER = 2/3,
+    SPOILED_FOOD_HEALTH = 0, SPOILED_FOOD_HUNGER = 0.5,
+  },
+  ACTIONS = {
+    EAT = { code = 11, id = "EAT" },
+    EQUIP = { code = 12, id = "EQUIP" },
+    UNEQUIP = { code = 13, id = "UNEQUIP" },
+  },
+  RPC = {
+    DirectWalking = "DirectWalking",
+    StopWalking = "StopWalking",
+    UseItemFromInvTile = "UseItemFromInvTile",
+  },
+  Ents = ents_by_guid,
+  ThePlayer = player,
+  TheNet = { GetSessionIdentifier = function() return "w-items" end },
+  TheWorld = {
+    meta = { session_identifier = "w-items" },
+    HasTag = function() return false end,
+    state = { isday = true },
+    Map = { IsPassableAtPoint = function() return true end },
+  },
+  TheSim = { FindEntities = function() return {} end, GetLightAtPoint = function() return 1 end },
+  CanEntitySeePoint = function() return true end,
+  SendRPCToServer = function(rpc, a, b) rpcs[#rpcs + 1] = { rpc = rpc, code = a, item = b } end,
+  json = { encode_compliant = function() return "{}" end, decode = function() return {} end },
+}
+
+local CAT = assert(load(CATALOG_SRC, "@catalog_data.lua"))()
+local native_rl = {}
+local host = assert(load(HOST_SRC, "@native_rl_host.lua"))()
+host.bind({
+  G = GLOBAL, session = "s-items", now = function() return 0 end, lifecycle = function() return "in_game" end,
+  report_error = function(e) error(tostring(e)) end, stop_player = function() end,
+  native_rl = native_rl, catalog = CAT,
+  http_url_valid = function() return true end,
+  http_default_url = function() return "http://127.0.0.1:8771/act" end,
+  http_post_act = function() end,
+})
+
+local snap = native_rl.build_client_snapshot(0)
+local by_slot = {}
+for _, row in ipairs(snap.inv) do by_slot[row.slot] = row end
+
+-- Weapon damage hierarchy: fresh hambat (59.5) > half hambat (44.625) > spear (34) > shovel (17) > lantern (0)
+assert(by_slot[0].prefab == "hambat" and by_slot[0].weapon_dmg == 59.5, "fresh hambat must be 59.5, got " .. tostring(by_slot[0].weapon_dmg))
+assert(by_slot[3].prefab == "hambat" and math.abs(by_slot[3].weapon_dmg - 44.625) < 0.01, "half hambat must be 44.625, got " .. tostring(by_slot[3].weapon_dmg))
+assert(by_slot[4].prefab == "spear" and by_slot[4].weapon_dmg == 34.0, "spear must be 34, got " .. tostring(by_slot[4].weapon_dmg))
+assert(by_slot[5].prefab == "shovel" and by_slot[5].weapon_dmg == 17.0, "shovel must be 17, got " .. tostring(by_slot[5].weapon_dmg))
+assert(by_slot[7].prefab == "lantern" and by_slot[7].weapon_dmg == 0.0, "lantern must have 0 weapon_dmg, got " .. tostring(by_slot[7].weapon_dmg))
+assert(by_slot[0].weapon_dmg > by_slot[3].weapon_dmg and by_slot[3].weapon_dmg > by_slot[4].weapon_dmg and by_slot[4].weapon_dmg > by_slot[5].weapon_dmg)
+
+-- Armor & speed multipliers
+assert(by_slot[1].prefab == "footballhat" and by_slot[1].armor_absorb == 0.8, "footballhat armor_absorb must be 0.8")
+assert(by_slot[6].prefab == "cane" and by_slot[6].speed_mult == 1.25 and by_slot[6].weapon_dmg == 17.0, "cane must have speed_mult=1.25, weapon_dmg=17")
+
+-- Food stats & staleness rules (blue_cap fresh +20, stale +6.667, spoiled 0; blue_cap_cooked -3 HP / +10 sanity)
+assert(by_slot[8].prefab == "blue_cap" and by_slot[8].eat_hp == 20.0 and by_slot[8].eat_hunger == 12.5 and by_slot[8].eat_sanity == -15.0)
+assert(by_slot[9].prefab == "blue_cap" and math.abs(by_slot[9].eat_hp - 6.667) < 0.02 and by_slot[9].eat_sanity == -15.0, "stale blue_cap eat_hp=" .. tostring(by_slot[9].eat_hp))
+assert(by_slot[10].prefab == "blue_cap" and by_slot[10].eat_hp == 0.0 and by_slot[10].eat_hunger == 6.25 and by_slot[10].eat_sanity == -15.0, "spoiled blue_cap eat_hp=" .. tostring(by_slot[10].eat_hp))
+assert(by_slot[11].prefab == "blue_cap_cooked" and by_slot[11].eat_hp == -3.0 and by_slot[11].eat_sanity == 10.0, "blue_cap_cooked eat_hp=" .. tostring(by_slot[11].eat_hp))
+-- Installed preparedfoods (sanity=12) MUST override compatibility catalog (SANITY_TINY=5)
+assert(by_slot[12].prefab == "meatballs" and by_slot[12].eat_hp == 3.0 and by_slot[12].eat_hunger == 62.5 and by_slot[12].eat_sanity == 12.0, "installed preparedfoods must override catalog meatballs sanity, got " .. tostring(by_slot[12].eat_sanity))
+
+-- Backpack overflow slots (18..31): blue_cap has EAT + eat_hp=20, hambat has EQUIP + perish-scaled dmg
+assert(by_slot[18] ~= nil and by_slot[18].prefab == "blue_cap" and by_slot[18].use_action == "EAT" and by_slot[18].eat_hp == 20.0, "backpack blue_cap slot 18 must have EAT and eat_hp=20")
+assert(by_slot[19] ~= nil and by_slot[19].prefab == "hambat" and by_slot[19].equip_action == "EQUIP" and by_slot[19].weapon_dmg > 50.0, "backpack hambat slot 19 must have EQUIP and perish-scaled dmg")
+
+-- Dispatch INV_USE (EAT) on backpack slot 18 (guid 301) and INV_EQUIP (EQUIP) on backpack slot 19 (guid 302)
+native_rl.dispatch_action({ dispatch = { verb = 4, move_active = false, action_code = "EAT", src_guid = 301, inv_slot = 18 } })
+native_rl.dispatch_action({ dispatch = { verb = 3, move_active = true, move_dir = 0, action_code = "EQUIP", src_guid = 302, inv_slot = 19 } })
+assert(#rpcs == 2, "expected 2 UseItemFromInvTile RPCs, got " .. tostring(#rpcs))
+assert(rpcs[1].rpc == "UseItemFromInvTile" and rpcs[1].code == 11 and rpcs[1].item == bp_blue, "backpack EAT must dispatch RPC.UseItemFromInvTile(ACTIONS.EAT.code, bp_blue)")
+assert(rpcs[2].rpc == "UseItemFromInvTile" and rpcs[2].code == 12 and rpcs[2].item == bp_hambat, "backpack EQUIP must dispatch RPC.UseItemFromInvTile(ACTIONS.EQUIP.code, bp_hambat)")
 return "OK"
 `;
     const rc = lauxlib.luaL_dostring(L, to_luastring(script));

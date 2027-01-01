@@ -3305,6 +3305,13 @@ class LiveServeAndEncoderTests(unittest.TestCase):
                     self.assertIn("entropy", out["rl_policy"])
                     self.assertIn("top_probs", out["rl_policy"])
                     self.assertGreaterEqual(out["latency_ms"], 0.0)
+                self.assertIsNotNone(server.service.warmup_thread_id)
+                self.assertEqual(
+                    server.service.warmup_thread_id,
+                    server.service.last_infer_thread_id,
+                    "HTTP /act inference must run on the exact same persistent worker thread as warmup",
+                )
+                self.assertNotEqual(server.service.warmup_thread_id, threading.get_ident())
 
                 # 4. POST /reset flushes compact .rl.jsonl.zst sidecar & resets hidden state
                 req_rst = urllib.request.Request(
@@ -3504,8 +3511,84 @@ class LiveServeAndEncoderTests(unittest.TestCase):
 
             with mock.patch.object(serve_mod, "load_checkpoint", side_effect=overwrite_on_load):
                 svc = NativePolicyService(ckpt, shard="overworld", device="cpu", deterministic=True)
-            self.assertEqual(svc.checkpoint_sha256, expected_sha)
-            self.assertEqual(svc.training_state["step"], 111)
+            try:
+                self.assertEqual(svc.checkpoint_sha256, expected_sha)
+                self.assertEqual(svc.training_state["step"], 111)
+            finally:
+                svc.close()
+
+    def test_serve_startup_warmup_and_auto_telemetry_compression_fallback(self):
+        import threading
+        from unittest import mock
+        from sim.native_train.replay_io import read_telemetry_lines
+        import sim.native_train.replay_io as replay_io_mod
+        from sim.native_train.serve import NativePolicyService
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ckpt = td_path / "warmup_ckpt.pt"
+            model = DstNativeV1ActorCritic(ModelConfig(d_model=64, n_layers=1, n_heads=2, gru_dim=64))
+            save_checkpoint(ckpt, model, training_state={"step": 77})
+
+            tel_auto = td_path / "tel_auto"
+            # Simulate a fresh host missing both zstandard and zstd CLI
+            with mock.patch.object(replay_io_mod, "_zstd_backend", return_value=(None, None)):
+                svc = NativePolicyService(
+                    ckpt,
+                    shard="caves",
+                    device="cpu",
+                    deterministic=True,
+                    telemetry_dir=tel_auto,
+                    telemetry_compression="auto",
+                )
+                try:
+                    # Startup warmup ran cleanly on a dedicated persistent worker thread
+                    # without creating sessions or telemetry files
+                    h = svc.health()
+                    self.assertEqual(h["active_sessions"], 0)
+                    self.assertGreaterEqual(h["warmup_ms"], 0.0)
+                    self.assertEqual(h["telemetry_compression"], "auto")
+                    self.assertEqual(h["telemetry_suffix"], ".rl.jsonl.gz")
+                    self.assertEqual(list(tel_auto.iterdir()), [])
+                    self.assertIsNotNone(svc.warmup_thread_id)
+                    self.assertNotEqual(svc.warmup_thread_id, threading.get_ident())
+
+                    # One /act + /reset runs on that exact same worker thread & flushes gzip telemetry
+                    snap = self._sample_snapshot(crowded=False)
+                    out = svc.act({**snap, "session": "s_gz", "activation_id": "a_gz", "step": 0, "reset_hidden": True})
+                    self.assertTrue(out["ok"])
+                    self.assertEqual(svc.last_infer_thread_id, svc.warmup_thread_id)
+                    rst = svc.reset({"session": "s_gz", "activation_id": "a_gz"})
+                    self.assertTrue(rst["ok"])
+                    self.assertEqual(len(rst["flushed_telemetry"]), 1)
+                    flushed = Path(rst["flushed_telemetry"][0])
+                    self.assertTrue(flushed.name.endswith(".rl.jsonl.gz"))
+                    rows = read_telemetry_lines(flushed)
+                    self.assertEqual(len(rows), 2)
+                finally:
+                    svc.close()
+                # Closing shuts down the worker cleanly and rejects subsequent act() calls
+                with self.assertRaises(RuntimeError):
+                    svc.act({**snap, "session": "s_after_close", "activation_id": "a_close", "step": 0})
+                svc.close()  # idempotent
+
+                # Explicit telemetry_compression="zstd" remains strict when zstd is missing
+                tel_strict = td_path / "tel_strict"
+                svc_strict = NativePolicyService(
+                    ckpt,
+                    shard="caves",
+                    device="cpu",
+                    deterministic=True,
+                    telemetry_dir=tel_strict,
+                    telemetry_compression="zstd",
+                )
+                try:
+                    self.assertEqual(svc_strict.health()["telemetry_suffix"], ".rl.jsonl.zst")
+                    svc_strict.act({**snap, "session": "s_zst", "activation_id": "a_zst", "step": 0, "reset_hidden": True})
+                    with self.assertRaises(RuntimeError):
+                        svc_strict.reset({"session": "s_zst", "activation_id": "a_zst"})
+                finally:
+                    svc_strict.close()
 
     def test_real_newyear_checkpoints_serve_inference_if_present(self):
         import math
@@ -3523,15 +3606,18 @@ class LiveServeAndEncoderTests(unittest.TestCase):
         snap = self._sample_snapshot(crowded=True)
         for ckpt_path, shard in present:
             svc = NativePolicyService(ckpt_path, shard=shard, device="cpu", deterministic=True)
-            h = svc.health()
-            self.assertEqual(h["obs_dim"], OBS)
-            self.assertEqual(h["mask_dim"], MASKS)
-            out = svc.act({**snap, "session": f"real_{shard}", "activation_id": "chk"})
-            self.assertTrue(out["ok"])
-            self.assertIn(out["action"]["verb"], range(9))
-            self.assertIn(out["action"]["move_dir"], range(9))
-            self.assertTrue(math.isfinite(out["rl_policy"]["value"]))
-            self.assertTrue(math.isfinite(out["rl_policy"]["entropy"]))
+            try:
+                h = svc.health()
+                self.assertEqual(h["obs_dim"], OBS)
+                self.assertEqual(h["mask_dim"], MASKS)
+                out = svc.act({**snap, "session": f"real_{shard}", "activation_id": "chk"})
+                self.assertTrue(out["ok"])
+                self.assertIn(out["action"]["verb"], range(9))
+                self.assertIn(out["action"]["move_dir"], range(9))
+                self.assertTrue(math.isfinite(out["rl_policy"]["value"]))
+                self.assertTrue(math.isfinite(out["rl_policy"]["entropy"]))
+            finally:
+                svc.close()
 
 
 if __name__ == "__main__":

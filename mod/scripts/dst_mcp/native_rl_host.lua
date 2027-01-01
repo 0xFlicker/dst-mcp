@@ -58,9 +58,212 @@ function M.bind(ctx)
     local native_rl = ctx.native_rl
     local combat_rl = ctx.combat_rl
     local rl_policy = ctx.rl_policy
+    local catalog = ctx.catalog
     local http_post_act = ctx.http_post_act
     local http_url_valid = ctx.http_url_valid
     local http_default_url = ctx.http_default_url
+
+    -- Optional read-only preparedfoods table from DST client scripts (zero-cheat static recipe stats).
+    local PREPARED_FOODS = nil
+    if type(G.require) == "function" then
+        local ok_pf, pf = pcall(G.require, "preparedfoods")
+        if ok_pf and type(pf) == "table" then PREPARED_FOODS = pf end
+    end
+
+    -- Static zero-cheat DST Build 768999 item stats (fallback when G.TUNING/G.VEGGIES is unavailable).
+    -- Values match scripts/tuning.lua, scripts/prefabs/*, and sim_bridge.rs 1:1.
+    local WEAPON_FALLBACK = {
+        spear = {34.0, 0.0, "SPEAR_DAMAGE"},
+        spear_wathgrithr = {42.5, 0.0, "WATHGRITHR_SPEAR_DAMAGE"},
+        tentaclespike = {51.0, 0.0, "SPIKE_DAMAGE"},
+        nightsword = {68.0, 0.0, "NIGHTSWORD_DAMAGE"},
+        batbat = {42.5, 0.0, "BATBAT_DAMAGE"},
+        ruins_bat = {59.5, 0.0, "RUINS_BAT_DAMAGE"},
+        sword_lunarplant = {38.0, 0.0, "SWORD_LUNARPLANT_DAMAGE"},
+        multitool_axe_pickaxe = {42.5, 0.0, "MULTITOOL_DAMAGE"},
+        axe = {27.2, 0.0, "AXE_DAMAGE"},
+        goldenaxe = {27.2, 0.0, "AXE_DAMAGE"},
+        pickaxe = {27.2, 0.0, "PICK_DAMAGE"},
+        goldenpickaxe = {27.2, 0.0, "PICK_DAMAGE"},
+        pickaxe_lunarplant = {32.5, 0.0, "PICKAXE_LUNARPLANT_DAMAGE"},
+        shovel = {17.0, 0.0, "SHOVEL_DAMAGE"},
+        goldenshovel = {17.0, 0.0, "SHOVEL_DAMAGE"},
+        shovel_lunarplant = {17.2, 0.0, "SHOVEL_LUNARPLANT_DAMAGE"},
+        hammer = {17.0, 0.0, "HAMMER_DAMAGE"},
+        pitchfork = {17.0, 0.0, "PITCHFORK_DAMAGE"},
+        goldenpitchfork = {17.0, 0.0, "PITCHFORK_DAMAGE"},
+        farm_hoe = {17.0, 0.0, "FARM_HOE_DAMAGE"},
+        golden_farm_hoe = {17.0, 0.0, "FARM_HOE_DAMAGE"},
+        torch = {17.0, 0.0, "TORCH_DAMAGE"},
+        lighter = {17.0, 0.0, "LIGHTER_DAMAGE"},
+        cane = {17.0, 0.0, "CANE_DAMAGE"},
+        orangestaff = {17.0, 0.0, "CANE_DAMAGE"},
+        umbrella = {17.0, 0.0, "UMBRELLA_DAMAGE"},
+        grass_umbrella = {17.0, 0.0, "UMBRELLA_DAMAGE"},
+        oar = {17.0, 0.0, "OAR_DAMAGE"},
+        oar_driftwood = {17.0, 0.0, "OAR_DAMAGE"},
+        whip = {27.2, 2.0, "WHIP_DAMAGE", "WHIP_RANGE"},
+        bullkelp_root = {27.2, 2.0, "BULLKELP_ROOT_DAMAGE", "WHIP_RANGE"},
+        boomerang = {27.2, 10.0, "BOOMERANG_DAMAGE"},
+        bugnet = {4.25, 0.0, "BUGNET_DAMAGE"},
+        thulecitebugnet = {4.25, 0.0, "THULECITEBUGNET_DAMAGE"},
+        fishingrod = {4.25, 0.0, "FISHINGROD_DAMAGE"},
+        oceanfishingrod = {4.25, 0.0, "FISHINGROD_DAMAGE"},
+        blowdart_pipe = {100.0, 10.0, "PIPE_DART_DAMAGE"},
+        blowdart_yellow = {60.0, 10.0, "YELLOW_DART_DAMAGE"},
+        blowdart_fire = {0.0, 10.0},
+        blowdart_sleep = {0.0, 10.0},
+        icestaff = {0.0, 10.0},
+        firestaff = {0.0, 10.0},
+    }
+
+    local ARMOR_FALLBACK = {
+        footballhat = {0.8, "ARMOR_FOOTBALLHAT_ABSORPTION"},
+        armorwood = {0.8, "ARMORWOOD_ABSORPTION"},
+        armorgrass = {0.6, "ARMORGRASS_ABSORPTION"},
+        armormarble = {0.95, "ARMORMARBLE_ABSORPTION"},
+        armorruins = {0.9, "ARMORRUINS_ABSORPTION"},
+        ruinshat = {0.9, "ARMOR_RUINSHAT_ABSORPTION"},
+        wathgrithrhat = {0.8, "ARMOR_WATHGRITHRHAT_ABSORPTION"},
+        beehat = {0.8, "ARMOR_BEEHAT_ABSORPTION"},
+        slurtlehat = {0.9, "ARMOR_SLURTLEHAT_ABSORPTION"},
+        armorsnurtleshell = {0.6, "ARMORSNURTLESHELL_ABSORPTION"},
+        armordragonfly = {0.7, "ARMORDRAGONFLY_ABSORPTION"},
+        hivehat = {0.7, "ARMOR_HIVEHAT_ABSORPTION"},
+        armor_sanity = {0.95, "ARMOR_SANITY_ABSORPTION"},
+        armorskeleton = {1.0, nil},
+        skeletonhat = {0.7, "ARMOR_SKELETONHAT_ABSORPTION"},
+        armor_bramble = {0.8, "ARMORBRAMBLE_ABSORPTION"},
+        armordreadstone = {0.9, "ARMORDREADSTONE_ABSORPTION"},
+        dreadstonehat = {0.9, "ARMOR_DREADSTONEHAT_ABSORPTION"},
+        armor_lunarplant = {0.8, "ARMOR_LUNARPLANT_ABSORPTION"},
+        lunarplanthat = {0.8, "ARMOR_LUNARPLANT_HAT_ABSORPTION"},
+        armor_voidcloth = {0.8, "ARMOR_VOIDCLOTH_ABSORPTION"},
+        voidclothhat = {0.8, "ARMOR_VOIDCLOTH_HAT_ABSORPTION"},
+        cookiecutterhat = {0.7, "ARMOR_COOKIECUTTERHAT_ABSORPTION"},
+        woodcarvedhat = {0.7, "ARMOR_WOODCARVED_HAT_ABSORPTION"},
+        scraphat = {0.85, "ARMOR_SCRAP_HAT_ABSORPTION"},
+        armorslurper = {0.6, "ARMORSLURPER_ABSORPTION"},
+    }
+
+    local SPEED_FALLBACK = {
+        cane = {1.25, "CANE_SPEED_MULT"},
+        orangestaff = {1.25, "CANE_SPEED_MULT"},
+        walking_stick = {1.15, "WALKING_STICK_SPEED_MULT"},
+        yellowamulet = {1.2, nil},
+        ruins_bat = {1.1, "RUINS_BAT_SPEED_MULT"},
+        armormarble = {0.7, "ARMORMARBLE_SLOW"},
+        piggyback = {0.9, "PIGGYBACK_SPEED_MULT"},
+        icehat = {0.9, "ICEHAT_SPEED_MULT"},
+    }
+
+    -- Base {health, hunger, sanity} before perish staleness adjustments.
+    local FOOD_FALLBACK = {
+        blue_cap = {20.0, 12.5, -15.0},
+        blue_cap_cooked = {-3.0, 0.0, 10.0},
+        green_cap = {0.0, 12.5, -50.0},
+        green_cap_cooked = {-1.0, 0.0, 15.0},
+        red_cap = {-20.0, 12.5, 0.0},
+        red_cap_cooked = {1.0, 0.0, -10.0},
+        meat = {1.0, 25.0, -10.0},
+        cookedmeat = {3.0, 25.0, 0.0},
+        meat_dried = {20.0, 25.0, 15.0},
+        smallmeat = {0.0, 12.5, -10.0},
+        cookedsmallmeat = {1.0, 12.5, 0.0},
+        smallmeat_dried = {8.0, 12.5, 10.0},
+        monstermeat = {-20.0, 18.75, -20.0},
+        cookedmonstermeat = {-3.0, 18.75, -10.0},
+        monstermeat_dried = {-3.0, 18.75, -5.0},
+        drumstick = {0.0, 12.5, -10.0},
+        drumstick_cooked = {1.0, 12.5, 0.0},
+        froglegs = {0.0, 12.5, -10.0},
+        froglegs_cooked = {1.0, 12.5, 0.0},
+        batwing = {3.0, 12.5, -10.0},
+        batwing_cooked = {8.0, 18.75, 0.0},
+        plantmeat = {0.0, 12.5, -10.0},
+        plantmeat_cooked = {1.0, 18.75, 0.0},
+        fishmeat_small = {1.0, 12.5, 0.0},
+        fishmeat_small_cooked = {1.0, 12.5, 0.0},
+        fishmeat = {1.0, 25.0, 0.0},
+        fishmeat_cooked = {8.0, 25.0, 0.0},
+        bird_egg = {0.0, 9.375, 0.0},
+        bird_egg_cooked = {0.0, 12.5, 0.0},
+        tallbirdegg = {3.0, 25.0, 0.0},
+        tallbirdegg_cooked = {0.0, 37.5, 0.0},
+        carrot = {1.0, 12.5, 0.0},
+        carrot_cooked = {3.0, 12.5, 0.0},
+        berries = {0.0, 9.375, 0.0},
+        berries_cooked = {1.0, 12.5, 0.0},
+        berries_juicy = {1.0, 12.5, 0.0},
+        berries_juicy_cooked = {3.0, 18.75, 0.0},
+        cave_banana = {1.0, 12.5, 0.0},
+        cave_banana_cooked = {3.0, 12.5, 0.0},
+        cutlichen = {3.0, 12.5, -5.0},
+        wormlight = {11.0, 25.0, 0.0},
+        wormlight_lesser = {3.0, 12.5, -10.0},
+        lightbulb = {1.0, 0.0, 0.0},
+        seeds = {0.0, 4.6875, 0.0},
+        seeds_cooked = {1.0, 4.6875, 0.0},
+        butterflywings = {8.0, 9.375, 0.0},
+        butter = {40.0, 25.0, 0.0},
+        honey = {3.0, 9.375, 0.0},
+        petals = {1.0, 0.0, 0.0},
+        petals_evil = {0.0, 0.0, -5.0},
+        cactus_meat = {-3.0, 12.5, -5.0},
+        cactus_meat_cooked = {1.0, 12.5, 15.0},
+        cactus_flower = {8.0, 12.5, 5.0},
+        kelp = {-1.0, 9.375, -10.0},
+        kelp_cooked = {0.0, 9.375, -5.0},
+        kelp_dried = {1.0, 9.375, 10.0},
+        ice = {0.5, 2.34375, 0.0},
+        pumpkin = {3.0, 37.5, 0.0},
+        pumpkin_cooked = {8.0, 37.5, 0.0},
+        corn = {3.0, 25.0, 0.0},
+        corn_cooked = {3.0, 12.5, 0.0},
+        eggplant = {8.0, 25.0, 0.0},
+        eggplant_cooked = {20.0, 25.0, 0.0},
+        watermelon = {3.0, 12.5, 5.0},
+        watermelon_cooked = {1.0, 12.5, 7.5},
+        acorn_cooked = {1.0, 9.375, 0.0},
+        meatballs = {3.0, 62.5, 5.0},
+        perogies = {40.0, 37.5, 5.0},
+        honeyham = {30.0, 75.0, 5.0},
+        honeynuggets = {20.0, 37.5, 5.0},
+        baconeggs = {20.0, 75.0, 5.0},
+        bonestew = {12.0, 150.0, 5.0},
+        dragonpie = {40.0, 75.0, 5.0},
+        trailmix = {30.0, 12.5, 5.0},
+        taffy = {-3.0, 25.0, 15.0},
+        fishsticks = {40.0, 37.5, 5.0},
+        butterflymuffin = {20.0, 37.5, 5.0},
+        frogglebunwich = {20.0, 37.5, 5.0},
+        turkeydinner = {20.0, 75.0, 5.0},
+        kabobs = {3.0, 37.5, 5.0},
+        flowersalad = {40.0, 12.5, 5.0},
+        waffles = {60.0, 37.5, 5.0},
+        bananapop = {20.0, 12.5, 33.0},
+        icecream = {0.0, 25.0, 50.0},
+        watermelonicle = {3.0, 12.5, 20.0},
+        pumpkincookie = {0.0, 37.5, 15.0},
+        surfnturf = {60.0, 37.5, 33.0},
+        monsterlasagna = {-20.0, 37.5, -20.0},
+        ratatouille = {3.0, 25.0, 5.0},
+        jammypreserves = {3.0, 37.5, 5.0},
+        fruitmedley = {20.0, 25.0, 5.0},
+        fishtacos = {20.0, 37.5, 5.0},
+        guacamole = {20.0, 37.5, 5.0},
+        hotchili = {20.0, 37.5, 0.0},
+        unagi = {20.0, 37.5, 5.0},
+        mandrakesoup = {100.0, 150.0, 5.0},
+    }
+
+    local HEALER_FALLBACK = {
+        bandage = {30.0, "HEALING_MEDLARGE"},
+        healingsalve = {20.0, "HEALING_MED"},
+        spidergland = {8.0, "HEALING_MEDSMALL"},
+        mosquitosack = {8.0, "HEALING_MEDSMALL"},
+        tillweedsalve = {8.0, "HEALING_MEDSMALL"},
+    }
 
     local function safe_call(fn, ...)
         if type(fn) ~= "function" then return nil end
@@ -200,23 +403,157 @@ function M.bind(ctx)
     end
 
     local function read_item_pct(item)
-        if not (item and item:IsValid()) then return 1.0 end
+        if not (item and item:IsValid()) then return 1.0, false end
         local cls = item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
         if cls then
             if cls.percentused and cls.percentused.value then
                 local pu = safe_call(cls.percentused.value, cls.percentused)
                 if type(pu) == "number" and pu <= 100 then
-                    return clamp(pu / 100.0, 0.0, 1.0)
+                    return clamp(pu / 100.0, 0.0, 1.0), false
                 end
             end
             if cls.perish and cls.perish.value then
                 local pe = safe_call(cls.perish.value, cls.perish)
                 if type(pe) == "number" and pe <= 62 then
-                    return clamp(pe / 62.0, 0.0, 1.0)
+                    return clamp(pe / 62.0, 0.0, 1.0), true
                 end
             end
         end
-        return 1.0
+        return 1.0, false
+    end
+
+    local function lookup_weapon_stats(prefab, pct)
+        local tuning = G.TUNING
+        if prefab == "hambat" then
+            local max_dmg = (tuning and tonumber(tuning.HAMBAT_DAMAGE)) or 59.5
+            local min_mod = (tuning and tonumber(tuning.HAMBAT_MIN_DAMAGE_MODIFIER)) or 0.5
+            return max_dmg * (min_mod + (1.0 - min_mod) * clamp(pct, 0.0, 1.0)), 0.0
+        end
+        if prefab == "glasscutter" then
+            local dmg = (tuning and type(tuning.GLASSCUTTER) == "table" and tonumber(tuning.GLASSCUTTER.DAMAGE)) or 68.0
+            return dmg, 0.0
+        end
+        if prefab == "moonglassaxe" then
+            local dmg = (tuning and type(tuning.MOONGLASSAXE) == "table" and tonumber(tuning.MOONGLASSAXE.DAMAGE)) or 34.0
+            return dmg, 0.0
+        end
+        local entry = WEAPON_FALLBACK[prefab]
+        if entry then
+            local dmg = (entry[3] and tuning and tonumber(tuning[entry[3]])) or entry[1]
+            local rng = (entry[4] and tuning and tonumber(tuning[entry[4]])) or entry[2]
+            return dmg, rng
+        end
+        if catalog and type(catalog.weapon_damage) == "function" then
+            local cdmg = safe_call(catalog.weapon_damage, G, prefab, pct)
+            if type(cdmg) == "number" then return cdmg, 0.0 end
+        end
+        return 0.0, 0.0
+    end
+
+    local function lookup_armor_absorb(prefab)
+        local entry = ARMOR_FALLBACK[prefab]
+        if not entry then return 0.0 end
+        local tuning = G.TUNING
+        return (entry[2] and tuning and tonumber(tuning[entry[2]])) or entry[1]
+    end
+
+    local function lookup_speed_mult(prefab)
+        local entry = SPEED_FALLBACK[prefab]
+        if not entry then return 1.0 end
+        local tuning = G.TUNING
+        return (entry[2] and tuning and tonumber(tuning[entry[2]])) or entry[1]
+    end
+
+    local function lookup_base_food_stats(prefab)
+        if PREPARED_FOODS and type(PREPARED_FOODS[prefab]) == "table" then
+            local pf = PREPARED_FOODS[prefab]
+            return tonumber(pf.health) or 0.0, tonumber(pf.hunger) or 0.0, tonumber(pf.sanity) or 0.0
+        end
+        if type(G.VEGGIES) == "table" then
+            local def = G.VEGGIES[prefab]
+            if type(def) == "table" then
+                return tonumber(def.health) or 0.0, tonumber(def.hunger) or 0.0, tonumber(def.sanity) or 0.0
+            end
+            local raw = prefab:match("^(.*)_cooked$")
+            def = raw and G.VEGGIES[raw] or nil
+            if type(def) == "table" then
+                return tonumber(def.cooked_health) or 0.0, tonumber(def.cooked_hunger) or 0.0, tonumber(def.cooked_sanity) or 0.0
+            end
+        end
+        if catalog and type(catalog.food_values) == "function" then
+            local hunger, health, sanity = safe_call(catalog.food_values, G, prefab)
+            if type(hunger) == "number" or type(health) == "number" or type(sanity) == "number" then
+                return tonumber(health) or 0.0, tonumber(hunger) or 0.0, tonumber(sanity) or 0.0
+            end
+        end
+        local fb = FOOD_FALLBACK[prefab]
+        if fb then
+            return fb[1], fb[2], fb[3]
+        end
+        return 0.0, 0.0, 0.0
+    end
+
+    local function lookup_food_stats(item, prefab, pct, has_perish_pct)
+        local base_hp, base_hunger, base_sanity = lookup_base_food_stats(prefab)
+        if base_hp == 0.0 and base_hunger == 0.0 and base_sanity == 0.0 then
+            return 0.0, 0.0, 0.0
+        end
+        local tuning = G.TUNING
+        local perish_fresh = (tuning and tonumber(tuning.PERISH_FRESH)) or 0.5
+        local perish_stale = (tuning and tonumber(tuning.PERISH_STALE)) or 0.2
+        local state = "fresh"
+        if has_tag(item, "spoiled") then
+            state = "spoiled"
+        elseif has_tag(item, "stale") then
+            state = "stale"
+        elseif has_tag(item, "fresh") then
+            state = "fresh"
+        elseif has_perish_pct then
+            if pct <= perish_stale then
+                state = "spoiled"
+            elseif pct < perish_fresh then
+                state = "stale"
+            end
+        end
+
+        local stale_hp = (tuning and tonumber(tuning.STALE_FOOD_HEALTH)) or (1.0 / 3.0)
+        local stale_hunger = (tuning and tonumber(tuning.STALE_FOOD_HUNGER)) or (2.0 / 3.0)
+        local spoiled_hp = (tuning and tonumber(tuning.SPOILED_FOOD_HEALTH)) or 0.0
+        local spoiled_hunger = (tuning and tonumber(tuning.SPOILED_FOOD_HUNGER)) or 0.5
+        local spoiled_sanity = -((tuning and tonumber(tuning.SANITY_SMALL)) or 10.0)
+
+        -- Matches DST components/edible.lua:72-143 spoilage rules 1:1.
+        local eat_hp = base_hp
+        if base_hp > 0.0 then
+            if state == "stale" then eat_hp = base_hp * stale_hp
+            elseif state == "spoiled" then eat_hp = base_hp * spoiled_hp end
+        end
+
+        local eat_hunger = base_hunger
+        if base_hunger > 0.0 then
+            if state == "stale" then eat_hunger = base_hunger * stale_hunger
+            elseif state == "spoiled" then eat_hunger = base_hunger * spoiled_hunger end
+        end
+
+        local eat_sanity = base_sanity
+        if base_sanity >= 0.0 then
+            if state == "stale" then
+                if base_sanity > 0.0 then eat_sanity = 0.0 end
+            elseif state == "spoiled" then
+                eat_sanity = spoiled_sanity
+            end
+        end
+
+        return eat_hp, eat_hunger, eat_sanity
+    end
+
+    local function lookup_healer_hp(prefab)
+        local entry = HEALER_FALLBACK[prefab]
+        if entry then
+            local tuning = G.TUNING
+            return (entry[2] and tuning and tonumber(tuning[entry[2]])) or entry[1]
+        end
+        return 20.0
     end
 
     local function collect_fuel_tags(ent)
@@ -252,10 +589,11 @@ function M.bind(ctx)
 
     local function build_inv_entry(player, item, slot_idx, has_torch_toss, has_active_item)
         if not (item and item:IsValid()) then return nil end
+        local prefab = tostring(item.prefab or "")
         local stk = item.replica and item.replica.stackable
         local count = (stk and safe_call(stk.StackSize, stk)) or 1
         local max_stack = (stk and safe_call(stk.MaxSize, stk)) or 1
-        local pct = read_item_pct(item)
+        local pct, has_perish_pct = read_item_pct(item)
 
         local eq = item.replica and item.replica.equippable
         local is_equippable = eq ~= nil or has_tag(item, "_equippable")
@@ -320,12 +658,12 @@ function M.bind(ctx)
 
         local use_action = nil
         local healer_hp = 0.0
-        if has_tag(item, "healer") or item.prefab == "healingsalve" or item.prefab == "bandage" then
-            healer_hp = item.prefab == "bandage" and 30.0 or 20.0
+        if has_tag(item, "healer") or HEALER_FALLBACK[prefab] ~= nil then
+            healer_hp = lookup_healer_hp(prefab)
             use_action = "HEAL"
         elseif is_edible then
             use_action = "EAT"
-        elseif has_tag(item, "flute") or item.prefab == "panflute" then
+        elseif has_tag(item, "flute") or prefab == "panflute" then
             use_action = "PLAY"
         elseif slot_idx == 0 and has_torch_toss and not has_active_item and can_toss_torch and pct > 0 then
             local px, _, pz = player.Transform:GetWorldPosition()
@@ -343,10 +681,18 @@ function M.bind(ctx)
             use_action = "TURNON"
         end
 
+        local eat_hp, eat_hunger, eat_sanity = 0.0, 0.0, 0.0
+        if is_edible then
+            eat_hp, eat_hunger, eat_sanity = lookup_food_stats(item, prefab, pct, has_perish_pct)
+        end
+        local weapon_dmg, weapon_range = lookup_weapon_stats(prefab, pct)
+        local armor_absorb = lookup_armor_absorb(prefab)
+        local speed_mult = lookup_speed_mult(prefab)
+
         return {
             slot = slot_idx,
             guid = tonumber(item.GUID) or 0,
-            prefab = tostring(item.prefab or ""),
+            prefab = prefab,
             count = math.max(1, math.floor(tonumber(count) or 1)),
             max_stack = math.max(1, math.floor(tonumber(max_stack) or 1)),
             pct = r3(pct),
@@ -354,16 +700,16 @@ function M.bind(ctx)
             food_type = food_type,
             is_meat_aggro = (food_type == "MEAT"),
             is_fast_eat = has_tag(item, "quickeat"),
-            eat_hp = 0.0,
-            eat_hunger = 0.0,
-            eat_sanity = 0.0,
-            healer_hp = healer_hp,
+            eat_hp = r3(eat_hp),
+            eat_hunger = r3(eat_hunger),
+            eat_sanity = r3(eat_sanity),
+            healer_hp = r3(healer_hp),
             is_equippable = is_equippable,
             equip_slot = equip_slot_str,
-            weapon_dmg = 0.0,
-            weapon_range = 0.0,
-            armor_absorb = 0.0,
-            speed_mult = 1.0,
+            weapon_dmg = r3(weapon_dmg),
+            weapon_range = r3(weapon_range),
+            armor_absorb = r3(armor_absorb),
+            speed_mult = r3(speed_mult),
             tool_mask = tool_mask,
             light_active = light_active,
             light_radius = r3(light_radius),
@@ -579,7 +925,8 @@ function M.bind(ctx)
                     free_main = free_main + 1
                 end
             end
-            local ov_cont = body_item and body_item.replica and body_item.replica.container
+            local ov_cont = (inv_rep.GetOverflowContainer and safe_call(inv_rep.GetOverflowContainer, inv_rep))
+                or (body_item and body_item.replica and body_item.replica.container)
             if ov_cont and ov_cont.GetItems then
                 has_overflow = true
                 local ov_items = safe_call(ov_cont.GetItems, ov_cont) or {}
@@ -909,14 +1256,14 @@ function M.bind(ctx)
                 end
                 native_rl.last_move = move_dir
             else
-                if native_rl.last_move ~= 0 or has_tag(player, "moving") then
+                if (native_rl.last_move or 0) ~= 0 or has_tag(player, "moving") then
                     G.SendRPCToServer(G.RPC.StopWalking)
                 end
                 native_rl.last_move = 0
             end
         else
             -- Buffered verbs (1,2,4,6,7,8): stop walking first so DirectWalking never cancels RPC.
-            if native_rl.last_move ~= 0 then
+            if (native_rl.last_move or 0) ~= 0 then
                 G.SendRPCToServer(G.RPC.StopWalking)
                 native_rl.last_move = 0
             end

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import ctypes as ct
 from dataclasses import asdict, dataclass, field
 import hashlib
@@ -32,7 +33,14 @@ import torch
 from . import IDS, MASKS, MOVE_VERBS, MOVES, OBS, SCHEMA_VERSION, VERB_NAMES, VERBS
 from .env import check_abi, library_path
 from .model import load_checkpoint, resolve_device
-from .replay_io import export_episode_telemetry, telemetry_step, validate_ticks_per_step
+from .replay_io import (
+    default_telemetry_suffix,
+    export_episode_telemetry,
+    telemetry_step,
+    validate_ticks_per_step,
+)
+
+TELEMETRY_COMPRESSIONS = ("auto", "zstd", "gzip", "none")
 
 MAX_PAYLOAD_BYTES = 2 * 1024 * 1024
 MAX_SESSIONS = 64
@@ -273,10 +281,15 @@ class NativePolicyService:
         deterministic: bool = True,
         lib_path: str | Path | None = None,
         telemetry_dir: str | Path | None = None,
+        telemetry_compression: str = "auto",
         ticks_per_step: int = 3,
     ):
         if shard not in ("auto", "overworld", "caves"):
             raise ValueError(f"shard must be 'auto', 'overworld', or 'caves', got {shard!r}")
+        if telemetry_compression not in TELEMETRY_COMPRESSIONS:
+            raise ValueError(
+                f"telemetry_compression must be one of {TELEMETRY_COMPRESSIONS}, got {telemetry_compression!r}"
+            )
         validate_ticks_per_step(ticks_per_step)
         self.checkpoint_path = Path(checkpoint_path).expanduser().resolve()
         if not self.checkpoint_path.is_file():
@@ -294,11 +307,131 @@ class NativePolicyService:
         self.shard = shard
         self.deterministic = bool(deterministic)
         self.ticks_per_step = int(ticks_per_step)
+        self.telemetry_compression = telemetry_compression
+        self.telemetry_suffix = self._resolve_telemetry_suffix(telemetry_compression)
         self.telemetry_dir = Path(telemetry_dir).expanduser().resolve() if telemetry_dir else None
         if self.telemetry_dir is not None:
             self.telemetry_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.Lock()
         self._sessions: OrderedDict[tuple[str, str], _SessionState] = OrderedDict()
+        self._closed = False
+        self._infer_executor = ThreadPoolExecutor(
+            max_workers=1,
+            thread_name_prefix="dst-policy-infer",
+        )
+        self.warmup_thread_id: int | None = None
+        self.last_infer_thread_id: int | None = None
+        try:
+            self.warmup_ms = self._infer_executor.submit(self._warmup_on_worker).result()
+        except Exception:
+            self.close()
+            raise
+
+    @staticmethod
+    def _resolve_telemetry_suffix(compression: str) -> str:
+        if compression == "auto":
+            return default_telemetry_suffix()
+        if compression == "zstd":
+            return ".rl.jsonl.zst"
+        if compression == "gzip":
+            return ".rl.jsonl.gz"
+        if compression == "none":
+            return ".rl.jsonl"
+        raise ValueError(f"unsupported telemetry_compression: {compression!r}")
+
+    def close(self) -> None:
+        """Shut down the persistent inference worker thread cleanly."""
+        with self._lock:
+            if self._closed:
+                return
+            self._closed = True
+        self._infer_executor.shutdown(wait=True, cancel_futures=False)
+
+    def _warmup_on_worker(self) -> float:
+        """Run a 1-step synthetic forward pass on the persistent inference worker thread so
+        cold worker-local CUDA TLS / cuBLAS context init never stalls req_seq == 0 on a live
+        client. Touches zero sessions and writes zero telemetry."""
+        t0 = time.perf_counter()
+        self.warmup_thread_id = threading.get_ident()
+        dummy_snap = {
+            "tick": 0,
+            "task": {"mode": 3},
+            "player": {"x": 0.0, "z": 0.0, "alive": True},
+            "world": {"is_day": True},
+            "inv": [],
+            "entities": [],
+            "recipes": [],
+        }
+        obs, ids, masks, _ = self.encoder.encode(dummy_snap)
+        obs_t = torch.from_numpy(obs).unsqueeze(0).to(self.device)
+        ids_t = torch.from_numpy(ids.astype(np.int64)).unsqueeze(0).to(self.device)
+        masks_t = torch.from_numpy(masks).unsqueeze(0).to(self.device)
+        g = self.model.config.gru_dim
+        actor_hx = torch.zeros((1, g), dtype=torch.float32, device=self.device)
+        critic_hx = (
+            torch.zeros((1, g), dtype=torch.float32, device=self.device)
+            if self.model.critic is not None
+            else None
+        )
+        with torch.inference_mode():
+            self.model.actor.act_and_evaluate(
+                obs_t,
+                ids_t,
+                masks_t,
+                hx=actor_hx,
+                deterministic=self.deterministic,
+                validate_inputs=True,
+            )
+            if self.model.critic is not None:
+                self.model.critic(obs_t, ids_t, priv_obs=None, hx=critic_hx)
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+        return round((time.perf_counter() - t0) * 1000.0, 3)
+
+    def _infer_step_on_worker(
+        self,
+        obs: np.ndarray,
+        ids: np.ndarray,
+        masks: np.ndarray,
+        actor_hx: torch.Tensor,
+        critic_hx: torch.Tensor | None,
+        deterministic: bool,
+    ) -> dict[str, Any]:
+        """Run one forward step on the same persistent worker thread warmed up in __init__."""
+        self.last_infer_thread_id = threading.get_ident()
+        obs_t = torch.from_numpy(obs).unsqueeze(0).to(self.device)
+        ids_t = torch.from_numpy(ids.astype(np.int64)).unsqueeze(0).to(self.device)
+        masks_t = torch.from_numpy(masks).unsqueeze(0).to(self.device)
+        with torch.inference_mode():
+            actor_out = self.model.actor.act_and_evaluate(
+                obs_t,
+                ids_t,
+                masks_t,
+                hx=actor_hx,
+                deterministic=deterministic,
+                validate_inputs=True,
+            )
+            next_actor_hx = actor_out["next_hx"]
+            if self.model.critic is not None:
+                critic_out = self.model.critic(obs_t, ids_t, priv_obs=None, hx=critic_hx)
+                next_critic_hx = critic_out["next_hx"]
+                value = float(critic_out["value"][0].item())
+            else:
+                next_critic_hx = None
+                value = 0.0
+            return {
+                "next_actor_hx": next_actor_hx,
+                "next_critic_hx": next_critic_hx,
+                "value": value,
+                "act_vec": tuple(int(v) for v in actor_out["actions"][0].tolist()),
+                "log_prob": float(actor_out["log_prob"][0].item()),
+                "entropy": float(actor_out["entropy"][0].item()),
+                "move_probs": [float(x) for x in actor_out["move_probs"][0].tolist()],
+                "verb_probs": [float(x) for x in actor_out["verb_probs"][0].tolist()],
+                "p_win": float(actor_out["p_win"][0].item()),
+                "p_death_5s": float(actor_out["p_death_5s"][0].item()),
+                "expected_dmg_5s": float(actor_out["expected_dmg_5s"][0].item()),
+            }
 
     def _new_session(self) -> _SessionState:
         g = self.model.config.gru_dim
@@ -331,7 +464,7 @@ class NativePolicyService:
         elif self.telemetry_dir is not None:
             safe = _SAFE_NAME_RE.sub("_", f"{key[0]}_{key[1]}").strip("_") or "session"
             seg = f"_part{state.flush_seq}" if state.flush_seq > 0 else ""
-            dest = self.telemetry_dir / f"{safe}_{int(state.created_at)}{seg}.rl.jsonl.zst"
+            dest = self.telemetry_dir / f"{safe}_{int(state.created_at)}{seg}{self.telemetry_suffix}"
         if dest is None:
             state.telemetry_rows.clear()
             return None
@@ -369,6 +502,9 @@ class NativePolicyService:
             "libdst_rl_loaded": True,
             "libdst_rl_path": str(self.encoder.lib_path),
             "telemetry_dir": str(self.telemetry_dir) if self.telemetry_dir else None,
+            "telemetry_compression": self.telemetry_compression,
+            "telemetry_suffix": self.telemetry_suffix,
+            "warmup_ms": self.warmup_ms,
         }
 
     def reset(self, body: Mapping[str, Any] | None = None) -> dict[str, Any]:
@@ -454,12 +590,10 @@ class NativePolicyService:
         snapshot = {k: v for k, v in body.items() if k in _SNAPSHOT_KEYS}
         obs, ids, masks, dispatch_meta = self.encoder.encode(snapshot)
 
-        obs_t = torch.from_numpy(obs).unsqueeze(0).to(self.device)
-        ids_t = torch.from_numpy(ids.astype(np.int64)).unsqueeze(0).to(self.device)
-        masks_t = torch.from_numpy(masks).unsqueeze(0).to(self.device)
-
         key = (session, activation_id)
         with self._lock:
+            if self._closed:
+                raise RuntimeError("NativePolicyService is closed")
             det = self.deterministic if det_override is None else det_override
             state = self._sessions.get(key)
             if reset_hidden:
@@ -487,37 +621,30 @@ class NativePolicyService:
                         )
                     self._sessions.move_to_end(key)
 
-            with torch.inference_mode():
-                actor_out = self.model.actor.act_and_evaluate(
-                    obs_t,
-                    ids_t,
-                    masks_t,
-                    hx=state.actor_hx,
-                    deterministic=det,
-                    validate_inputs=True,
-                )
-                next_actor_hx = actor_out["next_hx"]
-                if self.model.critic is not None:
-                    critic_out = self.model.critic(obs_t, ids_t, priv_obs=None, hx=state.critic_hx)
-                    next_critic_hx = critic_out["next_hx"]
-                    value = float(critic_out["value"][0].item())
-                else:
-                    next_critic_hx = None
-                    value = 0.0
+            infer_out = self._infer_executor.submit(
+                self._infer_step_on_worker,
+                obs,
+                ids,
+                masks,
+                state.actor_hx,
+                state.critic_hx,
+                det,
+            ).result()
 
-            state.actor_hx = next_actor_hx
-            state.critic_hx = next_critic_hx
+            state.actor_hx = infer_out["next_actor_hx"]
+            state.critic_hx = infer_out["next_critic_hx"]
+            value = infer_out["value"]
             if req_step is not None:
                 state.last_req_step = req_step
 
-            act_vec = tuple(int(v) for v in actor_out["actions"][0].tolist())
-            log_prob = float(actor_out["log_prob"][0].item())
-            entropy = float(actor_out["entropy"][0].item())
-            move_probs = [float(x) for x in actor_out["move_probs"][0].tolist()]
-            verb_probs = [float(x) for x in actor_out["verb_probs"][0].tolist()]
-            p_win = float(actor_out["p_win"][0].item())
-            p_death_5s = float(actor_out["p_death_5s"][0].item())
-            expected_dmg_5s = float(actor_out["expected_dmg_5s"][0].item())
+            act_vec = infer_out["act_vec"]
+            log_prob = infer_out["log_prob"]
+            entropy = infer_out["entropy"]
+            move_probs = infer_out["move_probs"]
+            verb_probs = infer_out["verb_probs"]
+            p_win = infer_out["p_win"]
+            p_death_5s = infer_out["p_death_5s"]
+            expected_dmg_5s = infer_out["expected_dmg_5s"]
 
             step_idx = state.step
             state.step += 1
@@ -610,11 +737,13 @@ class NativePolicyHTTPServer(ThreadingHTTPServer):
         *,
         request_timeout_s: float = DEFAULT_REQUEST_TIMEOUT_S,
         max_concurrent_requests: int = MAX_CONCURRENT_REQUESTS,
+        owns_service: bool = False,
     ):
         host = server_address[0]
         if host not in ("127.0.0.1", "localhost"):
             raise ValueError(f"serve.py is strictly loopback-only (127.0.0.1/localhost), got {host!r}")
         self.service = service
+        self._owns_service = bool(owns_service)
         self.request_timeout_s = float(request_timeout_s)
         self.concurrency_sem = threading.BoundedSemaphore(max(1, int(max_concurrent_requests)))
         super().__init__(server_address, _NativePolicyHandler)
@@ -624,6 +753,13 @@ class NativePolicyHTTPServer(ThreadingHTTPServer):
             f"localhost:{bound_port}",
             f"[::1]:{bound_port}",
         })
+
+    def server_close(self) -> None:
+        try:
+            super().server_close()
+        finally:
+            if self._owns_service:
+                self.service.close()
 
     def process_request(self, request, client_address) -> None:
         # Acquire connection capacity BEFORE spawning any worker thread so stalled
@@ -776,6 +912,7 @@ def create_server(
     deterministic: bool = True,
     lib_path: str | Path | None = None,
     telemetry_dir: str | Path | None = None,
+    telemetry_compression: str = "auto",
     ticks_per_step: int = 3,
 ) -> NativePolicyHTTPServer:
     service = NativePolicyService(
@@ -785,9 +922,14 @@ def create_server(
         deterministic=deterministic,
         lib_path=lib_path,
         telemetry_dir=telemetry_dir,
+        telemetry_compression=telemetry_compression,
         ticks_per_step=ticks_per_step,
     )
-    return NativePolicyHTTPServer((host, port), service)
+    try:
+        return NativePolicyHTTPServer((host, port), service, owns_service=True)
+    except Exception:
+        service.close()
+        raise
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -801,7 +943,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--device", default="auto", help="Torch device: auto|cpu|mps|cuda.")
     parser.add_argument("--stochastic", action="store_true", help="Sample actions instead of greedy argmax.")
     parser.add_argument("--lib", default=None, help="Optional explicit path to libdst_rl.")
-    parser.add_argument("--telemetry-dir", default=None, help="Optional directory to export .rl.jsonl.zst sidecars.")
+    parser.add_argument(
+        "--telemetry-dir",
+        default=None,
+        help="Optional directory to export compact Telemetry v2 sidecars.",
+    )
+    parser.add_argument(
+        "--telemetry-compression",
+        choices=TELEMETRY_COMPRESSIONS,
+        default="auto",
+        help="Telemetry sidecar compression: auto (zstd if available else gzip), zstd, gzip, or none.",
+    )
     parser.add_argument("--ticks-per-step", type=int, default=3, help="Sim ticks per step (default: 3 = 10 Hz).")
     args = parser.parse_args(argv)
 
@@ -814,13 +966,15 @@ def main(argv: list[str] | None = None) -> int:
         deterministic=not args.stochastic,
         lib_path=args.lib,
         telemetry_dir=args.telemetry_dir,
+        telemetry_compression=args.telemetry_compression,
         ticks_per_step=args.ticks_per_step,
     )
     health = server.service.health()
     print(
         f"[dst_native_v1.2 serve] listening on http://{args.host}:{server.server_address[1]} "
         f"checkpoint={health['checkpoint']} sha256={health['checkpoint_sha256'][:12]} "
-        f"device={health['device']} shard={health['shard']} det={health['deterministic']}",
+        f"device={health['device']} shard={health['shard']} det={health['deterministic']} "
+        f"warmup_ms={health['warmup_ms']} telemetry_suffix={health['telemetry_suffix']}",
         flush=True,
     )
     try:
