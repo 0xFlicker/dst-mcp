@@ -15,9 +15,9 @@ Applied on every episode reset across all tiers (knobs editable before Phase 1 c
 | **Backpack / main split** | When wearing `backpack` (or `piggyback`), randomly place `25%–55%` of stowed items—including backup armor, weapons, fuels, heals, and tools—inside overflow slots | Prevents assuming combat/light items only live in main slots `1..5`. |
 | **Inventory fullness** | Tier-specific `fill_fraction` (`35%–100%` of total slots), with **`15%–25%` full-inventory (0 free main slots)** episodes in `T2–T5` | Trains realistic full-pack looting, swapping, and crafting under slot pressure. |
 | **Condition / freshness jitter** | Randomized per item (`pct` in tier bounds); stressed drills sample low armor/light (`12%–25%`) and stale foods (`20%–55%`) | Matches real mid-expedition durability, Ham Bat perish scaling, and stale/fresh food triage. |
-| **Night / Caves starting light** | **No free ground lantern.** Wilson starts holding or wearing his own light (`torch`, `lantern`, `minerhat`, or `molehat`), except deliberate dark-pocket drills | Forces real light-drop, hat-swap, refuel, and post-fight recovery discipline. |
+| **Night / Caves starting light** | **No free ground lantern.** Wilson starts holding or wearing his own light (`torch`, `lantern`, `minerhat`, or `molehat`), except deliberate dark-pocket drills; when carrying `wormlight`/`wormlight_lesser` or `yellowstaff*`/`opalstaff*`, he may eat glow berries or cast a star/cold light natively | Forces real light-drop, hat-swap, refuel, glow-berry, staff-light, and post-fight recovery discipline. |
 | **Low-HP Fight starts** | `20%` of `FightClear`/`TargetMobs` draws start at `35–75 HP` (normal draws `85–150 HP`) | Trains disciplined dodging, armor swaps, and heal timing under pressure without fleeing. |
-| **Prefab hydration tag** | Items marked **`*`** are not yet in `dst-sim`'s 122-prefab hydration list and will be added in Phase 1 | Keeps Phase 1 hydration scope transparent during review. |
+| **Prefab hydration tag** | Items marked **`*`** are not yet in `dst-sim`'s 122-prefab save-hydration allowlist / offline fixture set and will be verified & added in Phase 1 (`wormlight`, `wormlight_lesser`, `cave_banana`, `cave_banana_cooked`, and `livinglog` already have Lua aliases/anim fixtures in `dst-sim`; `yellowstaff*`/`opalstaff*` need `staffs`/`stafflight` aliases + fixtures) | Keeps Phase 1 hydration scope transparent during review. |
 
 ---
 
@@ -51,8 +51,8 @@ Applied on every episode reset across all tiers (knobs editable before Phase 1 c
   - Heals/food (`2–3` stacks): `carrot` (`1–6`), `berries` (`2–8`), `butterflywings` (`1–4`), `cookedmeat`* (`1–3`), `healingsalve` (`1–2`), `smallmeat` (`1–3`).
 - **Clutter pool** *(sample `4–9` items to reach target fullness)*:
   - Tools (`1–3`): `pickaxe`, `axe` (if holding `spear`), `shovel`*, `hammer`*, `razor`*.
-  - Mats (`3–6`): `flint` (`2–15`), `rocks` (`2–20`), `log` (`2–15`), `goldnugget` (`1–10`), `nitre`* (`1–8`), `charcoal`* (`2–10`), `rope`* (`1–4`), `boards`* (`1–4`), `cutstone`* (`1–3`), `silk` (`1–8`), `spidergland` (`1–4`), `pigskin` (`1–4`), `pinecone` (`1–6`), `beefalowool`* (`1–6`), `stinger`* (`1–4`), `houndstooth`* (`1–4`).
-  - Extra food/junk (`0–2`): `monstermeat` (`1–3`), `red_cap` (`1–3`), `green_cap` (`1–3`), `berries_cooked`* (`2–6`), `carrot_cooked`* (`1–4`), `ash`* (`1–5`), `poop`* (`1–4`).
+  - Mats (`3–6`): `flint` (`2–15`), `rocks` (`2–20`), `log` (`2–15`), `livinglog` (`1–3`, rare treeguard drop), `goldnugget` (`1–10`), `nitre`* (`1–8`), `charcoal`* (`2–10`), `rope`* (`1–4`), `boards`* (`1–4`), `cutstone`* (`1–3`), `silk` (`1–8`), `spidergland` (`1–4`), `pigskin` (`1–4`), `pinecone` (`1–6`), `beefalowool`* (`1–6`), `stinger`* (`1–4`), `houndstooth`* (`1–4`).
+  - Extra food/junk (`0–2`): `monstermeat` (`1–3`), `cookedmonstermeat`* (`1–3`), `red_cap` (`1–3`), `green_cap` (`1–3`), `berries_cooked`* (`2–6`), `carrot_cooked`* (`1–4`), `ash`* (`1–5`), `poop`* (`1–4`).
 
 ---
 
@@ -67,12 +67,12 @@ Applied on every episode reset across all tiers (knobs editable before Phase 1 c
 - **Core bag items:**
   - Backup armor (`35%` or `100%` in stressed/trio draws): spare `footballhat` (`50%–100%`) or `armorwood` (`50%–100%`), plus `20%` chance of craft mats (`pigskin` `1–2` + `rope`* `1–2`).
   - Speed swap (`25%`): `cane`.
-  - Light: `65%` `lantern` (`20%–100%`) + `lightbulb` (`2–8`); `35%` `torch` (`25%–100%`); plus `twigs` (`4–25`) + `cutgrass` (`4–25`).
-  - Heals/food (`2–4` stacks): `perogies` (`2–6`, freshness `30%–100%`), `trailmix` (`1–4`), `butterflymuffin` (`1–4`), `meatballs`* (`1–4`), `healingsalve` (`1–3`), `green_cap_cooked`* (`1–4`).
+  - Light: `65%` `lantern` (`20%–100%`) + `lightbulb` (`2–8`); `35%` `torch` (`25%–100%`); plus `twigs` (`4–25`) + `cutgrass` (`4–25`); rare caller staff (`5%` `yellowstaff`* Star Caller's Staff, `2%` `opalstaff`* Moon Caller's Staff, `20%–100%` uses).
+  - Heals/food (`2–4` stacks): `perogies` (`2–6`, freshness `30%–100%`), `meat_dried`* (`1–5`, jerky), `smallmeat_dried`* (`1–4`), `honeyham`* (`1–4`), `bonestew`* (`1–2`), `trailmix` (`1–4`), `butterflymuffin` (`1–4`), `meatballs`* (`1–4`), `healingsalve` (`1–3`), `green_cap_cooked`* (`1–4`), `blue_cap_cooked`* (`1–4`).
 - **Clutter pool** *(sample `5–11` items to reach target fullness)*:
   - Tools (`2–4`): `axe`, `pickaxe`, `shovel`*, `hammer`*, `razor`*.
   - Seasonal/utility (`0–2`): `thermalstone`*, `umbrella`*, `strawhat`* / `tophat`* / `winterhat`*, `sewing_kit`*.
-  - Mats & drops (`4–8`): `flint` (`2–20`), `rocks` (`4–25`), `log` (`4–20`), `goldnugget` (`2–15`), `nitre`* (`2–12`), `charcoal`* (`2–12`), `rope`* (`1–6`), `boards`* (`1–6`), `cutstone`* (`1–4`), `silk` (`2–12`), `spidergland` (`1–6`), `pigskin` (`1–6`), `gears`* (`1–4`), `houndstooth`* (`1–8`), `meat` (`1–4`), `monstermeat` (`1–4`), `livinglog`* (`1–3`), `nightmarefuel`* (`1–6`), `spidereggsack` (`0–1`).
+  - Mats & drops (`4–8`): `flint` (`2–20`), `rocks` (`4–25`), `log` (`4–20`), `goldnugget` (`2–15`), `nitre`* (`2–12`), `charcoal`* (`2–12`), `rope`* (`1–6`), `boards`* (`1–6`), `cutstone`* (`1–4`), `silk` (`2–12`), `spidergland` (`1–6`), `pigskin` (`1–6`), `gears`* (`1–4`), `houndstooth`* (`1–8`), `meat` (`1–4`), `monstermeat` (`1–4`), `cookedmonstermeat`* (`1–3`), `livinglog` (`1–4`), `nightmarefuel`* (`1–6`), `spidereggsack` (`0–1`).
 
 ---
 
@@ -88,11 +88,11 @@ Applied on every episode reset across all tiers (knobs editable before Phase 1 c
   - Backup weapon (`35%`): `spear` or `tentaclespike` or `axe`.
   - Backup armor (`40%`): spare `footballhat` (`50%–100%`) or `armorwood` (`50%–100%`) or `slurtlehat` (`15%`).
   - Speed swap (`25%`): `cane`.
-  - Light: `lantern` (`15%–100%`) + `lightbulb` (`3–12`) + `55%` `minerhat` (`20%–100%`) + emergency `torch` (`25%–100%`) + `twigs` (`4–25`) + `cutgrass` (`4–25`).
-  - Heals/food (`3–4` stacks): `perogies` (`2–6`), `blue_cap` (`2–6`), `green_cap_cooked`* (`1–4`), `meatballs`* (`1–4`), `healingsalve` (`1–3`).
+  - Light: `lantern` (`15%–100%`) + `lightbulb` (`3–12`) + `55%` `minerhat` (`20%–100%`) + emergency `torch` (`25%–100%`) + `twigs` (`4–25`) + `cutgrass` (`4–25`); small chance of edible glow light (`10%` `wormlight` `1–2`, `12%` `wormlight_lesser` `1–3`) or caller staff (`8%` `yellowstaff`* Star Caller's Staff, `3%` `opalstaff`* Moon Caller's Staff, `20%–100%` uses).
+  - Heals/food (`3–4` stacks): `perogies` (`2–6`), `meat_dried`* (`1–5`, jerky), `honeyham`* (`1–4`), `bonestew`* (`1–2`), `blue_cap` (`2–6`), `blue_cap_cooked`* (`1–5`), `green_cap_cooked`* (`1–4`), `meatballs`* (`1–4`), `cave_banana` (`1–5`), `cave_banana_cooked` (`1–4`), `healingsalve` (`1–3`).
 - **Clutter pool** *(sample `6–12` items to reach target fullness)*:
   - Tools (`2–4`): `pickaxe`, `axe`, `shovel`*, `hammer`*.
-  - Cave mats & drops (`5–9`): `rocks` (`4–30`), `flint` (`2–20`), `goldnugget` (`2–15`), `nitre`* (`2–12`), `log` (`2–15`), `rope`* (`1–6`), `silk` (`2–12`), `pigskin` (`1–5`), `guano`* (`1–6`), `foliage`* (`1–6`), `batwing`* (`1–4`), `slurtleslime`* (`1–6`), `green_cap` (`1–4`), `red_cap` (`1–3`), `monstermeat` (`1–4`), `nightmarefuel`* (`1–8`), `cutstone`* (`1–4`), `boards`* (`1–4`).
+  - Cave mats & drops (`5–9`): `rocks` (`4–30`), `flint` (`2–20`), `goldnugget` (`2–15`), `nitre`* (`2–12`), `log` (`2–15`), `livinglog` (`1–4`, Mushgnome/forest haul), `rope`* (`1–6`), `silk` (`2–12`), `pigskin` (`1–5`), `guano`* (`1–6`), `foliage`* (`1–6`), `batwing`* (`1–4`), `slurtleslime`* (`1–6`), `green_cap` (`1–4`), `red_cap` (`1–3`), `monstermeat` (`1–4`), `cookedmonstermeat`* (`1–3`), `nightmarefuel`* (`1–8`), `cutstone`* (`1–4`), `boards`* (`1–4`).
 
 ---
 
@@ -107,11 +107,11 @@ Applied on every episode reset across all tiers (knobs editable before Phase 1 c
 - **Core bag items:**
   - Backup armor (`55%`): spare `footballhat` / `ruinshat` / `armorwood` (`45%–100%`), plus `25%` helmet craft mats (`pigskin` `1–3` + `rope`* `1–3`).
   - Speed / utility swaps: `cane` (`30%`), `yellowamulet` (`25%`, `30%–100%`), `panflute` (only on scenarios allowing Pan Flute drills).
-  - Light: `lantern` (`15%–100%`) + `lightbulb` (`3–14`) + (`50%` `minerhat`, `50%` `molehat`, `25%–100%`) + `torch` + `twigs`/`cutgrass`.
-  - Heals/food (`3–5` stacks): `perogies` (`2–8`), `blue_cap` (`2–6`), `green_cap_cooked`* (`1–5`), `meatballs`* (`1–4`), `cutlichen`* (`1–5`), `bandage`* / `healingsalve` (`1–3`).
+  - Light: `lantern` (`15%–100%`) + `lightbulb` (`3–14`) + (`50%` `minerhat`, `50%` `molehat`, `25%–100%`) + `torch` + `twigs`/`cutgrass`; small chance of glow berries (`12%` `wormlight` `1–2`, `12%` `wormlight_lesser` `1–3`) or caller staff (`12%` `yellowstaff`* Star Caller's Staff, `5%` `opalstaff`* Moon Caller's Staff, `20%–100%` uses).
+  - Heals/food (`3–5` stacks): `perogies` (`2–8`), `meat_dried`* (`2–6`, jerky), `honeyham`* (`1–4`), `bonestew`* (`1–2`), `blue_cap` (`2–6`), `blue_cap_cooked`* (`1–5`), `green_cap_cooked`* (`1–5`), `meatballs`* (`1–4`), `cave_banana` (`1–5`), `cave_banana_cooked` (`1–4`), `cutlichen`* (`1–5`), `bandage`* / `healingsalve` (`1–3`).
 - **Clutter pool** *(sample `6–13` items to reach target fullness)*:
   - Tools (`2–4`): `pickaxe`, `axe`, `shovel`*, `hammer`*.
-  - Ruins loot & mats (`6–10`): `thulecite`* (`2–14`), `thulecite_pieces`* (`2–16`), `nightmarefuel`* (`3–20`), `gears`* (`1–8`), `redgem`* / `bluegem`* / `purplegem`* / `orangegem`* / `yellowgem`* / `greengem`* (`1–4` each), `rocks` (`4–30`), `flint` (`2–20`), `goldnugget` (`2–15`), `cutstone`* (`1–6`), `rope`* (`1–6`), `silk` (`2–10`), `slurper_pelt`* (`1–4`), `livinglog`* (`1–4`), `monstermeat` (`1–4`).
+  - Ruins loot & mats (`6–10`): `thulecite`* (`2–14`), `thulecite_pieces`* (`2–16`), `nightmarefuel`* (`3–20`), `gears`* (`1–8`), `redgem`* / `bluegem`* / `purplegem`* / `orangegem`* / `yellowgem`* / `greengem`* (`1–4` each), `rocks` (`4–30`), `flint` (`2–20`), `goldnugget` (`2–15`), `cutstone`* (`1–6`), `rope`* (`1–6`), `silk` (`2–10`), `slurper_pelt`* (`1–4`), `livinglog` (`1–6`), `monstermeat` (`1–4`), `cookedmonstermeat`* (`1–3`).
 
 ---
 
@@ -129,11 +129,11 @@ Modeled directly on what Wilson actually carries after a Ruins rush into the Lab
   - Backup armor (`1–2` pieces): spare `footballhat` (`60%–100%`), `armorwood` (`60%–100%`), plus `40%` chance of mid-fight helmet craft mats (`pigskin` `1–4` + `rope`* `1–4`).
   - Backup weapon (`35%`): `tentaclespike` or `spear` or second `hambat` (`60%–100%`).
   - Mobility (`35%` `cane`, `25%` `yellowamulet` `35%–100%`).
-  - Light: `lantern` (`20%–100%`) + `lightbulb` (`4–16`) + `minerhat` or `molehat` (`25%–100%`) + `torch` (`30%–100%`) + `twigs` (`4–20`) + `cutgrass` (`4–20`).
-  - Heals/food (`3–5` stacks): `perogies` (`3–8`), `blue_cap` (`2–8`), `green_cap_cooked`* (`0–5`), `meatballs`* (`1–4`), `cutlichen`* (`0–5`), `healingsalve` / `bandage`* (`1–4`).
+  - Light: `lantern` (`20%–100%`) + `lightbulb` (`4–16`) + `minerhat` or `molehat` (`25%–100%`) + `torch` (`30%–100%`) + `twigs` (`4–20`) + `cutgrass` (`4–20`); small chance of glow berries (`12%` `wormlight` `1–2`, `10%` `wormlight_lesser` `1–3`) or caller staff (`15%` `yellowstaff`* Star Caller's Staff, `6%` `opalstaff`* Moon Caller's Staff, `20%–100%` uses).
+  - Heals/food (`3–5` stacks): `perogies` (`3–8`), `meat_dried`* (`2–6`, jerky), `honeyham`* (`1–4`), `bonestew`* (`1–2`), `blue_cap` (`2–8`), `blue_cap_cooked`* (`1–5`), `green_cap_cooked`* (`0–5`), `meatballs`* (`1–4`), `cave_banana` (`1–5`), `cave_banana_cooked` (`1–4`), `cutlichen`* (`0–5`), `healingsalve` / `bandage`* (`1–4`).
 - **Clutter pool** *(sample `6–14` items to reach `80%–100%` fullness; randomly shuffled across main + backpack)*:
   - Expedition tools (`2–4`): `pickaxe`, `axe`, `shovel`*, `hammer`*, `razor`*.
-  - Labyrinth / Ruins haul (`6–11`): `flint` (`2–20`), `rocks` (`4–30`), `goldnugget` (`2–20`), `nitre`* (`1–10`), `log` (`2–15`), `rope`* (`1–6`), `boards`* (`1–4`), `cutstone`* (`1–6`), `silk` (`2–12`), `pigskin` (`1–4`), `thulecite`* (`2–16`), `thulecite_pieces`* (`2–16`), `nightmarefuel`* (`4–20`), `gears`* (`1–8`), random gems (`redgem`* / `bluegem`* / `purplegem`* / `orangegem`* / `yellowgem`* / `greengem`*, `1–4`), `monstermeat` / `smallmeat` / `meat` (`1–4`, mixed freshness).
+  - Labyrinth / Ruins haul (`6–11`): `flint` (`2–20`), `rocks` (`4–30`), `goldnugget` (`2–20`), `nitre`* (`1–10`), `log` (`2–15`), `livinglog` (`1–6`), `rope`* (`1–6`), `boards`* (`1–4`), `cutstone`* (`1–6`), `silk` (`2–12`), `pigskin` (`1–4`), `thulecite`* (`2–16`), `thulecite_pieces`* (`2–16`), `nightmarefuel`* (`4–20`), `gears`* (`1–8`), random gems (`redgem`* / `bluegem`* / `purplegem`* / `orangegem`* / `yellowgem`* / `greengem`*, `1–4`), `monstermeat` / `cookedmonstermeat`* / `smallmeat` / `meat` (`1–4`, mixed freshness).
 - **Realistic Arrival Sanity & Shadow Co-Spawn Mix (`ancient_guardian`):**
   - **`65%` Low-Sanity Ruins Arrival (`sanity` sampled uniformly in `20–95` / `10%–47.5%`):** Matches realistic Labyrinth arrival after darkness + nightmare/sanity auras. Natural or co-spawned `crawlinghorror` / `terrorbeak` (1 active shadow at a time, staggered) engages alongside Ancient Guardian; Wilson must juggle pillar stuns, shadow kiting, and sanity food (`green_cap_cooked`*, `blue_cap` tradeoffs) without wasting light or getting corner-pinned.
   - **`35%` Moderate/High Sanity Arrival (`sanity` `110–190` / `55%–95%`):** Preserves clean boss-mechanics evaluation and direct apples-to-apples comparison against prior AG baselines.
@@ -159,4 +159,4 @@ Before we encode this into `config/training-inventories.json` and hydrate the `*
 1. **Weapon / armor mix:** Any weapons, armor, or hats missing or over-represented in `T0`–`T5` (e.g., `darksword`*, `glasscutter`*, `batbat`*, `armorsnurtleshell`*, `krampus_sack`*, `footballhat` vs `ruinshat` ratios)?
 2. **Clutter fullness:** Are `35–65%` (`T0`), `55–85%` (`T1`), `65–100%` (`T2`), `70–100%` (`T3`), `75–100%` (`T4`), and `80–100%` (`T5`) realistic for how full your bags are at each stage?
 3. **AG sanity split:** Is **`65%` low-sanity (`10%–47.5%`, shadow co-spawns) / `35%` moderate-high sanity** the right mix for `T5` Ancient Guardian?
-4. **Food / heal mix:** Any specific foods you want added or dropped (e.g., `meat_dried`* / jerky, `honeyham`*, `bonestew`*, `cookedmonstermeat`*, `blue_cap_cooked`*)?
+4. **Food / heal mix:** `meat_dried`* / `smallmeat_dried`*, `honeyham`*, `bonestew`*, `cookedmonstermeat`*, `blue_cap_cooked`*, `cave_banana` / `cave_banana_cooked`, and `wormlight` / `wormlight_lesser` are now included — any other foods or heals to add or adjust?
