@@ -343,7 +343,7 @@ postinit()
 -- Trigger one exchange and arm combat_rl via combat_mode sync.
 exchange_tick()
 assert(not last_exchange_obs.observation.observation_failed, "observe() failed: " .. tostring(last_exchange_obs.observation.last_error))
-assert(last_exchange_obs.observation.adapter.version == "0.29.0", "Expected adapter version 0.29.0")
+assert(last_exchange_obs.observation.adapter.version == "0.30.0", "Expected adapter version 0.30.0")
 local has_cap, has_v2, has_lua = false, false, false
 for _, c in ipairs(last_exchange_obs.observation.adapter.capabilities) do
     if c == "combat_rl" then has_cap = true end
@@ -394,7 +394,7 @@ TEST_RESULT = jsonenv.encode_compliant({
 `;
 
   const out = runLuaSandbox(jsonSource, luaScript);
-  assert.equal(out.adapter_version, '0.29.0');
+  assert.equal(out.adapter_version, '0.30.0');
   assert.ok(out.crl_period >= 0.090 && out.crl_period <= 0.096, `0.20.4: 10 Hz task period must be ~0.095s (2.85*FRAMES) to prevent 8.82 Hz 4-tick slip, got ${out.crl_period}`);
   const f1 = out.frame1;
   const f2 = out.frame2;
@@ -4806,7 +4806,7 @@ assert(fr_tb.obs[135] == 1.0, "Expected hungry -> ANIM_IDLE(0), got " .. tostrin
     const warmServer = new EventEmitter();
     warmServer.request = async ({ op }) => { if (op === 'trial_spawn') spawnCalled = true; return {}; };
     const baseObs = {
-      lifecycle: 'in_game', adapter: { version: '0.29.0' },
+      lifecycle: 'in_game', adapter: { version: '0.30.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },
@@ -5035,7 +5035,7 @@ TEST_RESULT = jsonenv.encode_compliant({
   try {
     const runtimeBuild = await computeRuntimeBuild();
     const base = {
-      lifecycle: 'in_game', adapter: { version: '0.29.0' },
+      lifecycle: 'in_game', adapter: { version: '0.30.0' },
       world: { day: 1, phase: 'day', shard: 'surface' },
       player: { prefab: 'wilson', x: 0, z: 0, health: { current: 150 }, controls_enabled: true, movement_prediction: false },
       inventory: { equipped: { hands: { prefab: 'axe', percent: 1 }, body: { prefab: 'armorwood', percent: 1 } }, items: [], counts: { axe: 1, armorwood: 1 } },

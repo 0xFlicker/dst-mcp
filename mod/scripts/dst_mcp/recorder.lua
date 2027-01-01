@@ -1,7 +1,7 @@
 -- Passive recorder, loaded only by the development adapter on first use.
 local G = GLOBAL
 local pcall, pairs, type, tostring, tonumber, math, table, json = G.pcall, G.pairs, G.type, G.tostring, G.tonumber, G.math, G.table, G.json
-function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error, rl_policy, summarize_beard)
+function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, install_rpc_hook, build_arena_frame, report_error, rl_policy, summarize_beard, native_rl)
     local demo_endpoint = "http://127.0.0.1:8766/demo"
     local BEARD_SACKS = {beard_sack_1 = true, beard_sack_2 = true, beard_sack_3 = true}
     local function read_beard_summary(player)
@@ -311,10 +311,25 @@ function DST_MCP_Recorder(demo_rec, combat_rl, session, now, r2, lifecycle, inst
                 frame.p.beard = beard_data
             end
         end
+        if native_rl and native_rl.active and type(native_rl.last_telemetry) == "table" then
+            local nt = native_rl.last_telemetry
+            if nt.action ~= nil then frame.action = nt.action end
+            if nt.policy ~= nil then frame.policy = nt.policy end
+            if nt.rays ~= nil then frame.rays = nt.rays end
+            if nt.vision ~= nil then frame.vision = nt.vision end
+            if nt.task ~= nil then frame.task = nt.task end
+            if nt.masks ~= nil then frame.masks = nt.masks end
+            if nt.recipes ~= nil then frame.recipes = nt.recipes end
+            if nt.entities_obs ~= nil then frame.entities_obs = nt.entities_obs end
+            if nt.rl_policy ~= nil then frame.rl_policy = nt.rl_policy end
+        end
         local expedition = demo_rec.schema == "expedition"
         if expedition then
             frame.schema = "expedition"
-            frame.control = combat_rl.active and "combat" or rl_policy.active and "guardian" or demo_rec.source
+            frame.control = (native_rl and native_rl.active and "native_rl")
+                or (combat_rl.active and "combat")
+                or (rl_policy.active and "guardian")
+                or demo_rec.source
         end
         demo_rec.buffer[#demo_rec.buffer + 1] = frame
         if #demo_rec.buffer >= (expedition and 3 or 10) or lc == "ghost" or (frame.ag and frame.ag.dead) then

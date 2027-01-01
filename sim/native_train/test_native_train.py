@@ -3060,5 +3060,479 @@ class EvaluationTests(unittest.TestCase):
         self.assertAlmostEqual(state_done["warmup"]["actor_lr_scale"], 1.0, places=6)
 
 
+class LiveServeAndEncoderTests(unittest.TestCase):
+    """Verify libdst_rl C-ABI client snapshot encoder and loopback serve.py HTTP server."""
+
+    @staticmethod
+    def _sample_snapshot(*, crowded: bool = True) -> dict:
+        entities = []
+        if crowded:
+            for i in range(36):
+                entities.append({
+                    "guid": 100 + i,
+                    "prefab": "rocks",
+                    "x": 2.0 + i * 0.25,
+                    "z": 0.0,
+                    "phys_radius": 0.25,
+                    "is_inventoryitem": True,
+                    "has_inventoryitem_tag": True,
+                    "primary_action": "PICKUP",
+                })
+            for k in range(4):
+                entities.append({
+                    "guid": 400 + k,
+                    "prefab": "pillar_ruins",
+                    "x": 10.0 + k * 1.5,
+                    "z": 3.0,
+                    "phys_radius": 2.35,
+                    "is_obstacle": True,
+                    "is_charge_barrier": True,
+                })
+            for k in range(6):
+                entities.append({
+                    "guid": 500 + k,
+                    "prefab": "ruins_cavein_obstacle",
+                    "x": 12.0 + k * 1.2,
+                    "z": -3.0,
+                    "phys_radius": 1.0,
+                    "is_obstacle": True,
+                    "is_charge_barrier": True,
+                })
+        entities.append({
+            "guid": 999,
+            "prefab": "spider",
+            "anim": "atk",
+            "anim_frame": 6,
+            "x": 5.5,
+            "z": -1.0,
+            "vx": -2.0,
+            "vz": 0.0,
+            "rot_deg": 180.0,
+            "phys_radius": 0.5,
+            "moving": True,
+            "attacking": True,
+            "has_combat": True,
+            "is_hostile": True,
+            "is_aggroed": True,
+            "is_monster": True,
+            "primary_action": "ATTACK",
+        })
+        return {
+            "tick": 30,
+            "task": {"mode": 0, "waypoint": [6.0, 0.0], "designated_guids": [999]},
+            "player": {
+                "guid": 1,
+                "x": 0.0,
+                "y": 0.0,
+                "z": 0.0,
+                "vx": 0.5,
+                "vz": 0.0,
+                "rot_deg": 0.0,
+                "hp": 140.0,
+                "hp_max": 150.0,
+                "hunger": 120.0,
+                "hunger_max": 150.0,
+                "sanity": 180.0,
+                "sanity_max": 200.0,
+                "wet_pct": 0.0,
+                "temperature": 25.0,
+                "alive": True,
+                "is_ghost": False,
+                "free_main_slots": 13,
+                "in_light": True,
+                "light_val": 1.0,
+            },
+            "world": {
+                "is_day": True,
+                "is_dusk": False,
+                "is_night": False,
+                "time_in_phase": 0.3,
+                "cycles": 1,
+                "is_caves": False,
+                "season_index": 0,
+                "is_raining": False,
+                "clr8": [20.0] * 8,
+                "light8": [1.0] * 8,
+                "web8": [1.0] * 8,
+            },
+            "inv": [
+                {
+                    "slot": 0,
+                    "guid": 10,
+                    "prefab": "lantern",
+                    "pct": 0.5,
+                    "is_equippable": True,
+                    "equip_slot": "hands",
+                    "light_active": True,
+                    "light_radius": 4.0,
+                    "accepts_fuel_tags": ["CAVE"],
+                    "equip_action": "UNEQUIP",
+                    "use_action": "TURNOFF",
+                },
+                {
+                    "slot": 3,
+                    "guid": 11,
+                    "prefab": "lightbulb",
+                    "count": 4,
+                    "max_stack": 40,
+                    "pct": 0.9,
+                    "is_edible": True,
+                    "food_type": "VEGGIE",
+                    "eat_hp": 1.0,
+                    "fuel_tag": "CAVE",
+                    "fuel_value": 90.0,
+                    "use_action": "EAT",
+                },
+            ],
+            "entities": entities,
+            "recipes": [
+                {
+                    "name": "torch",
+                    "can_build": True,
+                    "knows_recipe": True,
+                    "sortkey": 1.0,
+                    "num_ingredients": 2,
+                    "is_light_or_fire": True,
+                }
+            ],
+        }
+
+    def test_client_snapshot_encoder_bit_exact_and_fail_closed(self):
+        from sim.native_train import IDS, MASKS, OBS
+        from sim.native_train.serve import ClientSnapshotEncoder
+
+        enc = ClientSnapshotEncoder()
+        snap = self._sample_snapshot(crowded=True)
+        obs1, ids1, masks1, meta1 = enc.encode(snap)
+        self.assertEqual(obs1.shape, (OBS,))
+        self.assertEqual(ids1.shape, (IDS,))
+        self.assertEqual(masks1.shape, (MASKS,))
+        self.assertTrue(np.isfinite(obs1).all())
+        self.assertTrue(np.isin(masks1, (0, 1)).all())
+        self.assertEqual(len(meta1["entities"]), 32)
+        guids = [e["guid"] for e in meta1["entities"]]
+        self.assertIn(999, guids)
+        self.assertEqual(sum(1 for e in meta1["entities"] if e["prefab"] == "pillar_ruins"), 4)
+        self.assertEqual(sum(1 for e in meta1["entities"] if e["prefab"] == "ruins_cavein_obstacle"), 4)
+        self.assertEqual(meta1["inv_apply_inv_actions"].get("3,0"), "ADDFUEL")
+
+        # Reversing candidate order MUST produce bit-identical obs, ids, masks, and dispatch order.
+        snap_rev = dict(snap, entities=list(reversed(snap["entities"])))
+        obs2, ids2, masks2, meta2 = enc.encode(snap_rev)
+        np.testing.assert_array_equal(obs1.view(np.uint32), obs2.view(np.uint32))
+        np.testing.assert_array_equal(ids1, ids2)
+        np.testing.assert_array_equal(masks1, masks2)
+        self.assertEqual(meta1, meta2)
+
+        # Malformed snapshot fails closed.
+        with self.assertRaises(ValueError):
+            enc.encode({"task": {"mode": 9}, "player": {"x": 0.0, "z": 0.0}})
+        with self.assertRaises(ValueError):
+            enc.encode(b"{invalid")
+
+    def test_serve_http_endpoints_and_telemetry_export(self):
+        import threading
+        import urllib.error
+        import urllib.request
+        from sim.native_train import MASKS, OBS, SCHEMA_VERSION
+        from sim.native_train.replay_io import read_telemetry_lines
+        from sim.native_train.serve import create_server
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            ckpt = td_path / "test_ckpt.pt"
+            model = DstNativeV1ActorCritic(ModelConfig(d_model=64, n_layers=1, n_heads=2, gru_dim=64))
+            save_checkpoint(ckpt, model, training_state={"step": 1234})
+
+            # Non-loopback bind is strictly rejected.
+            with self.assertRaises(ValueError):
+                create_server(ckpt, host="0.0.0.0", port=0, device="cpu")
+
+            tel_dir = td_path / "telemetry"
+            server = create_server(
+                ckpt,
+                host="127.0.0.1",
+                port=0,
+                shard="overworld",
+                device="cpu",
+                deterministic=True,
+                telemetry_dir=tel_dir,
+            )
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+
+                # 1. GET /health
+                with urllib.request.urlopen(f"{base}/health", timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                    health = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(health["ok"])
+                self.assertEqual(health["schema_version"], SCHEMA_VERSION)
+                self.assertEqual(health["obs_dim"], OBS)
+                self.assertEqual(health["mask_dim"], MASKS)
+                self.assertTrue(health["libdst_rl_loaded"])
+                self.assertEqual(len(health["checkpoint_sha256"]), 64)
+
+                # 2. Browser Origin header rejected with 403
+                req_origin = urllib.request.Request(f"{base}/health", headers={"Origin": "https://evil.example"})
+                with self.assertRaises(urllib.error.HTTPError) as ctx_err:
+                    urllib.request.urlopen(req_origin, timeout=5)
+                self.assertEqual(ctx_err.exception.code, 403)
+
+                # 3. POST /act (2 steps)
+                snap = self._sample_snapshot(crowded=False)
+                snap["session"] = "s1"
+                snap["activation_id"] = "act1"
+                for step_i in range(2):
+                    snap["tick"] = step_i * 3
+                    raw = json.dumps(snap).encode("utf-8")
+                    req = urllib.request.Request(
+                        f"{base}/act", data=raw, method="POST", headers={"Content-Type": "application/json"}
+                    )
+                    with urllib.request.urlopen(req, timeout=5) as resp:
+                        self.assertEqual(resp.status, 200)
+                        out = json.loads(resp.read().decode("utf-8"))
+                    self.assertTrue(out["ok"])
+                    self.assertEqual(out["step"], step_i)
+                    self.assertIn("action", out)
+                    self.assertIn("dispatch", out)
+                    self.assertIn("rl_policy", out)
+                    self.assertIn("telemetry", out)
+                    self.assertIn("policy", out["telemetry"])
+                    self.assertIn("value", out["rl_policy"])
+                    self.assertIn("entropy", out["rl_policy"])
+                    self.assertIn("top_probs", out["rl_policy"])
+                    self.assertGreaterEqual(out["latency_ms"], 0.0)
+
+                # 4. POST /reset flushes compact .rl.jsonl.zst sidecar & resets hidden state
+                req_rst = urllib.request.Request(
+                    f"{base}/reset",
+                    data=json.dumps({"session": "s1", "activation_id": "act1"}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_rst, timeout=5) as resp:
+                    rst = json.loads(resp.read().decode("utf-8"))
+                self.assertTrue(rst["ok"])
+                self.assertEqual(len(rst["flushed_telemetry"]), 1)
+                tel_path = Path(rst["flushed_telemetry"][0])
+                self.assertTrue(tel_path.is_file())
+                rows = read_telemetry_lines(tel_path)
+                self.assertEqual(rows[0]["type"], "header")
+                self.assertEqual(len(rows), 3)  # header + 2 steps
+
+                # 5. Malformed JSON rejected with 400
+                req_bad = urllib.request.Request(
+                    f"{base}/act",
+                    data=b'{"player":{"x":0,"z":0},"task":{"mode":99}}',
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_bad:
+                    urllib.request.urlopen(req_bad, timeout=5)
+                self.assertEqual(ctx_bad.exception.code, 400)
+
+                # 6. Duplicate/out-of-order step rejected with 409 WITHOUT mutating GRU hidden state
+                seq_snap = self._sample_snapshot(crowded=False)
+                seq_snap["session"] = "s_seq"
+                seq_snap["activation_id"] = "a_seq"
+                seq_snap["step"] = 0
+                seq_snap["reset_hidden"] = True
+                req_s0 = urllib.request.Request(
+                    f"{base}/act",
+                    data=json.dumps(seq_snap).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with urllib.request.urlopen(req_s0, timeout=5) as resp:
+                    self.assertEqual(resp.status, 200)
+                hx_before = server.service._sessions[("s_seq", "a_seq")].actor_hx.clone()
+
+                # Duplicate step 0 (reset_hidden=False) -> 409 Conflict, GRU unchanged
+                seq_dup = dict(seq_snap, step=0, reset_hidden=False)
+                req_dup = urllib.request.Request(
+                    f"{base}/act",
+                    data=json.dumps(seq_dup).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_dup:
+                    urllib.request.urlopen(req_dup, timeout=5)
+                self.assertEqual(ctx_dup.exception.code, 409)
+                self.assertTrue(
+                    torch.equal(server.service._sessions[("s_seq", "a_seq")].actor_hx, hx_before)
+                )
+
+                # Duplicate reset_hidden=True, step=0 on an already-active session -> 409 Conflict, GRU unchanged
+                seq_dup_rst = dict(seq_snap, step=0, reset_hidden=True)
+                req_dup_rst = urllib.request.Request(
+                    f"{base}/act",
+                    data=json.dumps(seq_dup_rst).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_dr:
+                    urllib.request.urlopen(req_dup_rst, timeout=5)
+                self.assertEqual(ctx_dr.exception.code, 409)
+                self.assertTrue(
+                    torch.equal(server.service._sessions[("s_seq", "a_seq")].actor_hx, hx_before)
+                )
+
+                # reset_hidden=True with nonzero step -> 409 Conflict
+                seq_bad_rst = dict(seq_snap, step=3, reset_hidden=True)
+                req_bad_rst = urllib.request.Request(
+                    f"{base}/act",
+                    data=json.dumps(seq_bad_rst).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json"},
+                )
+                with self.assertRaises(urllib.error.HTTPError) as ctx_br:
+                    urllib.request.urlopen(req_bad_rst, timeout=5)
+                self.assertEqual(ctx_br.exception.code, 409)
+
+                # 7. Empty Origin header AND non-loopback Host header rejected with 403
+                import http.client
+
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn.request("GET", "/health", headers={"Host": f"127.0.0.1:{port}", "Origin": ""})
+                r_empty_orig = conn.getresponse()
+                r_empty_orig.read()
+                conn.close()
+                self.assertEqual(r_empty_orig.status, 403)
+
+                conn2 = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                conn2.request("GET", "/health", headers={"Host": "evil.example:8771"})
+                r_bad_host = conn2.getresponse()
+                r_bad_host.read()
+                conn2.close()
+                self.assertEqual(r_bad_host.status, 403)
+
+                # 8. MAX_SESSIONS LRU cap enforced on /reset as well as /act
+                from sim.native_train.serve import MAX_SESSIONS
+
+                for i in range(MAX_SESSIONS + 5):
+                    req_m = urllib.request.Request(
+                        f"{base}/reset",
+                        data=json.dumps({"session": f"flood_{i}", "activation_id": "a"}).encode("utf-8"),
+                        method="POST",
+                        headers={"Content-Type": "application/json"},
+                    )
+                    with urllib.request.urlopen(req_m, timeout=5) as resp:
+                        body_m = json.loads(resp.read().decode("utf-8"))
+                    self.assertLessEqual(body_m["active_sessions"], MAX_SESSIONS)
+
+                # 9. Telemetry cap enforced before append & flush failure disables telemetry cleanly
+                import sim.native_train.serve as serve_mod
+
+                orig_cap = serve_mod.MAX_TELEMETRY_STEPS_PER_SESSION
+                orig_flush = server.service._flush_session_locked
+                try:
+                    serve_mod.MAX_TELEMETRY_STEPS_PER_SESSION = 1
+                    st_fail = server.service.act({**self._sample_snapshot(crowded=False), "session": "s_tf", "activation_id": "a_tf", "step": 0, "reset_hidden": True})
+                    self.assertTrue(st_fail["ok"])
+                    self.assertEqual(len(server.service._sessions[("s_tf", "a_tf")].telemetry_rows), 1)
+
+                    def boom(*_args, **_kwargs):
+                        raise OSError("disk full")
+
+                    server.service._flush_session_locked = boom
+                    st_fail2 = server.service.act({**self._sample_snapshot(crowded=False), "session": "s_tf", "activation_id": "a_tf", "step": 1})
+                    self.assertTrue(st_fail2["ok"])
+                    sess_tf = server.service._sessions[("s_tf", "a_tf")]
+                    self.assertTrue(sess_tf.telemetry_disabled)
+                    self.assertEqual(len(sess_tf.telemetry_rows), 0)
+                finally:
+                    serve_mod.MAX_TELEMETRY_STEPS_PER_SESSION = orig_cap
+                    server.service._flush_session_locked = orig_flush
+
+                # 10. Connection capacity acquired BEFORE spawning worker thread (stalled slowloris -> 503)
+                import socket
+                import time
+                from sim.native_train.serve import NativePolicyHTTPServer
+
+                cap_server = NativePolicyHTTPServer(
+                    ("127.0.0.1", 0),
+                    server.service,
+                    request_timeout_s=2.0,
+                    max_concurrent_requests=1,
+                )
+                cap_port = cap_server.server_address[1]
+                cap_thread = threading.Thread(target=cap_server.serve_forever, daemon=True)
+                cap_thread.start()
+                stalled = socket.create_connection(("127.0.0.1", cap_port), timeout=2.0)
+                try:
+                    # Send partial header so worker 1 stalls waiting for rest of request
+                    stalled.sendall(b"GET /health HTTP/1.1\r\n")
+                    time.sleep(0.05)
+                    probe = socket.create_connection(("127.0.0.1", cap_port), timeout=2.0)
+                    try:
+                        probe.settimeout(2.0)
+                        resp_bytes = probe.recv(256)
+                    finally:
+                        probe.close()
+                    self.assertTrue(resp_bytes.startswith(b"HTTP/1.1 503"), f"expected 503, got {resp_bytes!r}")
+                finally:
+                    stalled.close()
+                    cap_server.shutdown()
+                    cap_server.server_close()
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    def test_serve_single_read_atomic_checkpoint_hash_and_load(self):
+        import hashlib
+        from unittest import mock
+        from sim.native_train.serve import NativePolicyService
+        import sim.native_train.serve as serve_mod
+
+        with tempfile.TemporaryDirectory() as td:
+            ckpt = Path(td) / "atomic.pt"
+            model_a = DstNativeV1ActorCritic(ModelConfig(d_model=64, n_layers=1, n_heads=2, gru_dim=64))
+            save_checkpoint(ckpt, model_a, training_state={"step": 111})
+            expected_sha = hashlib.sha256(ckpt.read_bytes()).hexdigest()
+
+            real_load = serve_mod.load_checkpoint
+
+            def overwrite_on_load(src, *args, **kwargs):
+                # Overwrite the file on disk while load_checkpoint runs; single-read
+                # BytesIO ensures loaded weights AND checkpoint_sha256 come from raw_bytes!
+                self.assertIsInstance(src, io.BytesIO)
+                ckpt.write_bytes(b"corrupted-after-read")
+                return real_load(src, *args, **kwargs)
+
+            with mock.patch.object(serve_mod, "load_checkpoint", side_effect=overwrite_on_load):
+                svc = NativePolicyService(ckpt, shard="overworld", device="cpu", deterministic=True)
+            self.assertEqual(svc.checkpoint_sha256, expected_sha)
+            self.assertEqual(svc.training_state["step"], 111)
+
+    def test_real_newyear_checkpoints_serve_inference_if_present(self):
+        import math
+        from sim.native_train import MASKS, OBS
+        from sim.native_train.serve import NativePolicyService
+
+        repo_root = Path(__file__).resolve().parents[2]
+        candidates = [
+            (repo_root / ".local/newyear/ow_full_ny1/best.pt", "overworld"),
+            (repo_root / ".local/newyear/cv_anchor_ny/best.pt", "caves"),
+        ]
+        present = [(p, s) for p, s in candidates if p.is_file()]
+        if not present:
+            self.skipTest("No local .local/newyear checkpoints present")
+        snap = self._sample_snapshot(crowded=True)
+        for ckpt_path, shard in present:
+            svc = NativePolicyService(ckpt_path, shard=shard, device="cpu", deterministic=True)
+            h = svc.health()
+            self.assertEqual(h["obs_dim"], OBS)
+            self.assertEqual(h["mask_dim"], MASKS)
+            out = svc.act({**snap, "session": f"real_{shard}", "activation_id": "chk"})
+            self.assertTrue(out["ok"])
+            self.assertIn(out["action"]["verb"], range(9))
+            self.assertIn(out["action"]["move_dir"], range(9))
+            self.assertTrue(math.isfinite(out["rl_policy"]["value"]))
+            self.assertTrue(math.isfinite(out["rl_policy"]["entropy"]))
+
+
 if __name__ == "__main__":
     unittest.main()

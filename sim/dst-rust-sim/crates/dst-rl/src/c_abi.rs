@@ -35,6 +35,9 @@ use std::slice;
 
 use serde::{Deserialize, Serialize};
 
+use crate::client_snapshot::{
+    encode_client_snapshot_json, MAX_CLIENT_SNAPSHOT_JSON_BYTES,
+};
 use crate::latency::{LatencyConfig, NativeAction};
 use crate::pool::{PoolScenario, SimPool, SimPoolConfig, MAX_POOL_ENVS};
 use crate::priv_obs::{PRIV_DIM, PRIV_ENT_DIM, PRIV_GLOBAL_DIM};
@@ -905,4 +908,468 @@ pub unsafe extern "C" fn dst_pool_destroy(handle: *mut DstPoolHandle) {
             drop(Box::from_raw(handle));
         }
     }));
+}
+
+fn write_err_cstr(err_out: *mut u8, err_cap: usize, msg: &str) {
+    if err_out.is_null() || err_cap == 0 {
+        return;
+    }
+    let bytes = msg.as_bytes();
+    let copy_len = bytes.len().min(err_cap - 1);
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), err_out, copy_len);
+        ptr::write(err_out.add(copy_len), 0);
+    }
+}
+
+/// Encodes a strictly client-visible JSON snapshot into the locked `dst_native_v1.2` flat tensors
+/// (`obs_out[2347]`, `ids_out[120]`, `masks_out[2250]`), reusing 100% of `ZeroCheatView`'s
+/// 2-tier priority sort, 4+4 `charge_barrier` overflow rescue, and Build `768999` legal mask
+/// validation.
+///
+/// If `meta_out` is non-null, writes the 1:1 slot-to-GUID/action dispatch JSON (not NUL-terminated)
+/// and stores its byte length in `*meta_len_out`. Returns `0` on success, `-1` on invalid input,
+/// pointer/overlap error, or insufficient `meta_cap` (writing a NUL-terminated diagnostic to
+/// `err_out` if provided).
+///
+/// # Safety
+/// - `json_ptr` must point to `json_len` initialized UTF-8 bytes.
+/// - `obs_out` (`*mut f32`, 4-byte aligned, `2347` elements), `ids_out` (`*mut u32`, 4-byte
+///   aligned, `120` elements), and `masks_out` (`*mut u8`, `2250` elements) must be valid,
+///   mutually non-overlapping writable buffers (MAY be uninitialized on entry).
+/// - If `meta_out` is non-null, `meta_len_out` must also be non-null and aligned, and `meta_out`
+///   must be writable for `meta_cap` bytes without overlapping other buffers.
+/// - If `err_out` is non-null and `err_cap > 0`, `err_out` must be writable for `err_cap` bytes
+///   without overlapping other buffers.
+#[no_mangle]
+pub unsafe extern "C" fn dst_encode_client_snapshot_json(
+    json_ptr: *const u8,
+    json_len: usize,
+    obs_out: *mut f32,
+    ids_out: *mut u32,
+    masks_out: *mut u8,
+    meta_out: *mut u8,
+    meta_cap: usize,
+    meta_len_out: *mut usize,
+    err_out: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    catch_unwind(AssertUnwindSafe(|| {
+        // Validate err_out range & bounds FIRST without writing a single byte until
+        // disjointness from every input/output buffer has been proven.
+        let err_range = if !err_out.is_null() && err_cap > 0 {
+            let Some(re) = byte_range(err_out as *const u8, err_cap) else {
+                return -1;
+            };
+            Some(re)
+        } else {
+            None
+        };
+
+        // Validate json_ptr/json_len range INDEPENDENT of MAX_CLIENT_SNAPSHOT_JSON_BYTES
+        // so oversized json_len overlapping err_out or overflowing address space is caught
+        // BEFORE writing any byte to err_out.
+        let json_range = if json_len == 0 {
+            None
+        } else {
+            let Some(rj) = byte_range(json_ptr, json_len) else {
+                return -1;
+            };
+            Some(rj)
+        };
+        let obs_range = byte_range(obs_out as *const f32, NATIVE_V1_FLAT_OBS_DIM);
+        let ids_range = byte_range(ids_out as *const u32, NATIVE_V1_FLAT_ID_DIM);
+        let masks_range = byte_range(masks_out as *const u8, NATIVE_V1_FLAT_MASK_DIM);
+
+        let meta_ranges = if meta_out.is_null() {
+            if !meta_len_out.is_null() {
+                let Some(r_ml) = byte_range(meta_len_out as *const usize, 1) else {
+                    return -1;
+                };
+                Some((None, r_ml))
+            } else {
+                None
+            }
+        } else {
+            let (Some(r_meta), Some(r_ml)) = (
+                byte_range(meta_out as *const u8, meta_cap),
+                byte_range(meta_len_out as *const usize, 1),
+            ) else {
+                return -1;
+            };
+            Some((Some(r_meta), r_ml))
+        };
+
+        // Check disjointness of err_out against EVERY known buffer BEFORE touching err_out.
+        if let Some(re) = err_range {
+            for r in [json_range, obs_range, ids_range, masks_range]
+                .into_iter()
+                .flatten()
+            {
+                if ranges_overlap(re, r) {
+                    return -1;
+                }
+            }
+            if let Some((opt_rm, r_ml)) = meta_ranges {
+                if ranges_overlap(re, r_ml) || opt_rm.is_some_and(|rm| ranges_overlap(re, rm)) {
+                    return -1;
+                }
+            }
+            // Safe to initialize err_out now that it is proven disjoint from all other buffers.
+            ptr::write(err_out, 0);
+        }
+
+        if json_len == 0 || json_len > MAX_CLIENT_SNAPSHOT_JSON_BYTES {
+            write_err_cstr(err_out, err_cap, "client snapshot JSON length out of bounds");
+            return -1;
+        }
+        let (Some(r_json), Some(r_obs), Some(r_ids), Some(r_masks)) =
+            (json_range, obs_range, ids_range, masks_range)
+        else {
+            write_err_cstr(err_out, err_cap, "null or misaligned tensor/json pointer");
+            return -1;
+        };
+
+        // Ensure all output buffers are mutually disjoint and disjoint from input JSON.
+        let mut out_ranges: Vec<(usize, usize)> = vec![r_obs, r_ids, r_masks];
+        if let Some((opt_rm, r_ml)) = meta_ranges {
+            if let Some(rm) = opt_rm {
+                out_ranges.push(rm);
+            }
+            out_ranges.push(r_ml);
+        }
+        for i in 0..out_ranges.len() {
+            if ranges_overlap(out_ranges[i], r_json) {
+                write_err_cstr(err_out, err_cap, "output buffer overlaps json input");
+                return -1;
+            }
+            for j in (i + 1)..out_ranges.len() {
+                if ranges_overlap(out_ranges[i], out_ranges[j]) {
+                    write_err_cstr(err_out, err_cap, "output buffers must not overlap");
+                    return -1;
+                }
+            }
+        }
+
+        let json_bytes = slice::from_raw_parts(json_ptr, json_len);
+        let mut obs_tmp = vec![0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids_tmp = vec![0u32; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks_tmp = vec![0u8; NATIVE_V1_FLAT_MASK_DIM];
+
+        let meta = match encode_client_snapshot_json(
+            json_bytes,
+            &mut obs_tmp,
+            &mut ids_tmp,
+            &mut masks_tmp,
+        ) {
+            Ok(m) => m,
+            Err(e) => {
+                write_err_cstr(err_out, err_cap, &e.to_string());
+                return -1;
+            }
+        };
+
+        let meta_bytes = if !meta_out.is_null() {
+            match serde_json::to_vec(&meta) {
+                Ok(b) => {
+                    if b.len() > meta_cap {
+                        write_err_cstr(
+                            err_out,
+                            err_cap,
+                            &format!(
+                                "meta_out buffer too small: needed {} bytes, cap {}",
+                                b.len(),
+                                meta_cap
+                            ),
+                        );
+                        return -1;
+                    }
+                    Some(b)
+                }
+                Err(e) => {
+                    write_err_cstr(err_out, err_cap, &e.to_string());
+                    return -1;
+                }
+            }
+        } else {
+            None
+        };
+
+        // Write validated outputs atomically into potentially uninitialized caller buffers (`F-041`).
+        ptr::copy_nonoverlapping(obs_tmp.as_ptr(), obs_out, NATIVE_V1_FLAT_OBS_DIM);
+        ptr::copy_nonoverlapping(ids_tmp.as_ptr(), ids_out, NATIVE_V1_FLAT_ID_DIM);
+        ptr::copy_nonoverlapping(masks_tmp.as_ptr(), masks_out, NATIVE_V1_FLAT_MASK_DIM);
+        if let Some(mb) = meta_bytes {
+            if !mb.is_empty() {
+                ptr::copy_nonoverlapping(mb.as_ptr(), meta_out, mb.len());
+            }
+            ptr::write(meta_len_out, mb.len());
+        } else if !meta_len_out.is_null() {
+            ptr::write(meta_len_out, 0);
+        }
+        0
+    }))
+    .unwrap_or(-1)
+}
+
+#[cfg(test)]
+mod client_snapshot_ffi_tests {
+    use super::*;
+    use crate::client_snapshot::{
+        build_zero_cheat_view_from_snapshot, ClientSnapshotDispatchMeta, ClientSnapshotEntity,
+        ClientSnapshotInput, ClientSnapshotInvItem, ClientSnapshotPlayer, ClientSnapshotRecipe,
+        ClientSnapshotTask, ClientSnapshotWorld,
+    };
+    use crate::zero_cheat::{encode_native_v1, TaskMode};
+
+    #[test]
+    fn ffi_encode_client_snapshot_bit_exact_and_safe() {
+        let mut entities = Vec::new();
+        for i in 0..34u32 {
+            entities.push(ClientSnapshotEntity {
+                guid: 1000 + i,
+                prefab: "cutgrass".to_owned(),
+                x: 1.5 + i as f32 * 0.2,
+                z: 0.0,
+                is_inventoryitem: true,
+                has_inventoryitem_tag: true,
+                primary_action: Some("PICKUP".to_owned()),
+                ..ClientSnapshotEntity::default()
+            });
+        }
+        entities.push(ClientSnapshotEntity {
+            guid: 5001,
+            prefab: "pillar_ruins".to_owned(),
+            x: 11.0,
+            z: 2.0,
+            phys_radius: 2.35,
+            is_obstacle: true,
+            is_charge_barrier: true,
+            ..ClientSnapshotEntity::default()
+        });
+        entities.push(ClientSnapshotEntity {
+            guid: 7777,
+            prefab: "spider".to_owned(),
+            anim: "atk".to_owned(),
+            anim_frame: 4,
+            x: 5.0,
+            z: -1.0,
+            has_combat: true,
+            is_hostile: true,
+            is_aggroed: true,
+            is_monster: true,
+            primary_action: Some("ATTACK".to_owned()),
+            ..ClientSnapshotEntity::default()
+        });
+
+        let snap = ClientSnapshotInput {
+            tick: 42,
+            task: ClientSnapshotTask {
+                mode: TaskMode::FightClear as u8,
+                waypoint: None,
+                designated_guids: vec![7777],
+            },
+            player: ClientSnapshotPlayer {
+                guid: 1,
+                x: 0.0,
+                y: 0.0,
+                z: 0.0,
+                vx: 0.0,
+                vz: 0.0,
+                rot_deg: 90.0,
+                hp: 150.0,
+                hp_max: 150.0,
+                hunger: 150.0,
+                hunger_max: 150.0,
+                sanity: 200.0,
+                sanity_max: 200.0,
+                wet_pct: 0.0,
+                temperature: 25.0,
+                alive: true,
+                is_ghost: false,
+                moving: false,
+                busy: false,
+                attacking: false,
+                electrocuted: false,
+                frozen: false,
+                on_web: false,
+                on_road: false,
+                fire_dmg: false,
+                has_active_item: false,
+                free_main_slots: 14,
+                free_overflow_slots: 0,
+                has_overflow_container: false,
+                in_light: true,
+                light_val: 1.0,
+                vis_radius: None,
+                darkness_ticks: 0,
+                has_nightvision: Some(false),
+                inked: false,
+                in_storm_without_vision: false,
+                is_riding: false,
+                is_heavy_lifting: false,
+                has_torch_toss: false,
+                builder_busy: false,
+                has_pending_inv_rpc: false,
+            },
+            world: ClientSnapshotWorld::default(),
+            inv: vec![ClientSnapshotInvItem {
+                slot: 0,
+                guid: 20,
+                prefab: "axe".to_owned(),
+                pct: 0.85,
+                is_equippable: true,
+                equip_slot: Some("hands".to_owned()),
+                weapon_dmg: 27.2,
+                tool_mask: 1,
+                equip_action: Some("UNEQUIP".to_owned()),
+                ..ClientSnapshotInvItem::default()
+            }],
+            entities,
+            recipes: vec![ClientSnapshotRecipe {
+                name: "torch".to_owned(),
+                can_build: true,
+                knows_recipe: true,
+                num_ingredients: 2,
+                is_light_or_fire: true,
+                ..ClientSnapshotRecipe::default()
+            }],
+        };
+
+        let payload = serde_json::to_vec(&snap).unwrap();
+        let (ref_view, ref_meta) = build_zero_cheat_view_from_snapshot(snap).unwrap();
+        let ref_enc = encode_native_v1(&ref_view);
+
+        let mut obs = vec![MaybeUninit::<f32>::uninit(); NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![MaybeUninit::<u32>::uninit(); NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = vec![MaybeUninit::<u8>::uninit(); NATIVE_V1_FLAT_MASK_DIM];
+        let mut meta_buf = vec![0u8; 65536];
+        let mut meta_len: usize = 0;
+        let mut err_buf = vec![0u8; 512];
+
+        let rc = unsafe {
+            dst_encode_client_snapshot_json(
+                payload.as_ptr(),
+                payload.len(),
+                obs.as_mut_ptr().cast::<f32>(),
+                ids.as_mut_ptr().cast::<u32>(),
+                masks.as_mut_ptr().cast::<u8>(),
+                meta_buf.as_mut_ptr(),
+                meta_buf.len(),
+                &mut meta_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc, 0, "FFI call failed: {:?}", CStr::from_bytes_until_nul(&err_buf));
+
+        let obs_init: Vec<f32> = obs.into_iter().map(|v| unsafe { v.assume_init() }).collect();
+        let ids_init: Vec<u32> = ids.into_iter().map(|v| unsafe { v.assume_init() }).collect();
+        let masks_init: Vec<u8> = masks.into_iter().map(|v| unsafe { v.assume_init() }).collect();
+
+        for (i, (&a, &b)) in obs_init.iter().zip(ref_enc.obs.iter()).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "FFI obs[{i}] mismatch");
+        }
+        assert_eq!(ids_init, ref_enc.ids);
+        assert_eq!(masks_init, ref_enc.masks);
+
+        let parsed_meta: ClientSnapshotDispatchMeta =
+            serde_json::from_slice(&meta_buf[..meta_len]).unwrap();
+        assert_eq!(parsed_meta, ref_meta);
+        assert!(parsed_meta.entities.iter().any(|e| e.guid == 5001));
+        assert!(parsed_meta.entities.iter().any(|e| e.guid == 7777));
+
+        // Negative control: tiny meta buffer must fail cleanly with diagnostic error string.
+        let mut small_meta = vec![0u8; 8];
+        let mut obs2 = vec![0.0f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids2 = vec![0u32; NATIVE_V1_FLAT_ID_DIM];
+        let mut masks2 = vec![0u8; NATIVE_V1_FLAT_MASK_DIM];
+        let rc_small = unsafe {
+            dst_encode_client_snapshot_json(
+                payload.as_ptr(),
+                payload.len(),
+                obs2.as_mut_ptr(),
+                ids2.as_mut_ptr(),
+                masks2.as_mut_ptr(),
+                small_meta.as_mut_ptr(),
+                small_meta.len(),
+                &mut meta_len,
+                err_buf.as_mut_ptr(),
+                err_buf.len(),
+            )
+        };
+        assert_eq!(rc_small, -1);
+        let err_str = CStr::from_bytes_until_nul(&err_buf)
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(err_str.contains("too small"), "unexpected error: {err_str}");
+
+        // Negative control: overlapping err_out MUST return -1 without mutating the overlapped input buffer.
+        let mut shared_json = payload.clone();
+        let snapshot_before = shared_json.clone();
+        let rc_overlap = unsafe {
+            dst_encode_client_snapshot_json(
+                shared_json.as_ptr(),
+                shared_json.len(),
+                obs2.as_mut_ptr(),
+                ids2.as_mut_ptr(),
+                masks2.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                shared_json.as_mut_ptr(),
+                shared_json.len(),
+            )
+        };
+        assert_eq!(rc_overlap, -1);
+        assert_eq!(
+            shared_json, snapshot_before,
+            "overlapping err_out must leave input buffer byte-identical"
+        );
+
+        // Overlapping err_out with obs_out must also return -1 without touching obs_out.
+        let obs_sentinel = vec![42.5f32; NATIVE_V1_FLAT_OBS_DIM];
+        let mut obs3 = obs_sentinel.clone();
+        let rc_obs_overlap = unsafe {
+            dst_encode_client_snapshot_json(
+                payload.as_ptr(),
+                payload.len(),
+                obs3.as_mut_ptr(),
+                ids2.as_mut_ptr(),
+                masks2.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                obs3.as_mut_ptr().cast::<u8>(),
+                16,
+            )
+        };
+        assert_eq!(rc_obs_overlap, -1);
+        assert_eq!(obs3, obs_sentinel, "overlapping err_out must not mutate obs_out");
+
+        // Negative control: oversized json_len overlapping err_out MUST return -1 without
+        // writing any error string into the overlapped buffer.
+        let mut sentinel_buf = vec![0xABu8; 64];
+        let sentinel_before = sentinel_buf.clone();
+        let rc_oversized_overlap = unsafe {
+            dst_encode_client_snapshot_json(
+                sentinel_buf.as_ptr(),
+                MAX_CLIENT_SNAPSHOT_JSON_BYTES + 1024,
+                obs2.as_mut_ptr(),
+                ids2.as_mut_ptr(),
+                masks2.as_mut_ptr(),
+                ptr::null_mut(),
+                0,
+                ptr::null_mut(),
+                sentinel_buf.as_mut_ptr(),
+                sentinel_buf.len(),
+            )
+        };
+        assert_eq!(rc_oversized_overlap, -1);
+        assert_eq!(
+            sentinel_buf, sentinel_before,
+            "oversized json_len overlapping err_out must leave buffer byte-identical"
+        );
+    }
 }

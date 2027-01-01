@@ -357,6 +357,24 @@ export function createMcp(bridge) {
     expected_session: z.string().min(1).max(128).optional(),
     expected_activation_id: z.string().min(1).max(128).optional(),
   }, args => bridge.setCombatMode(args));
+  register('dst_native_rl_mode', 'Toggle the zero-cheat DST Native RL v1.2 live client host (10 Hz default, loopback HTTP policy server on 127.0.0.1:8771/act backed by libdst_rl). Runs stock Overworld, Caves, and Ancient Guardian checkpoints on strictly client-visible state with Lag Compensation OFF and feeds RL policy telemetry into recorded demos for dst-viewer convert.', {
+    active: z.boolean(),
+    port: z.number().int().min(1024).max(65535).default(8771),
+    url: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+\/act$/).optional(),
+    hz: z.number().int().min(5).max(20).default(10),
+    task_mode: z.union([
+      z.number().int().min(0).max(4),
+      z.enum(['fight_clear', 'defend_only', 'evade_escape', 'forage_survive', 'target_mobs']),
+    ]).default('forage_survive'),
+    waypoint: z.union([
+      z.tuple([coordinate, coordinate]),
+      z.object({ x: coordinate, z: coordinate }),
+    ]).nullable().optional(),
+    target_ids: z.array(entity).max(16).optional(),
+    timeout_seconds: z.number().int().min(5).max(600).default(180),
+    expected_session: z.string().min(1).max(128).optional(),
+    expected_activation_id: z.string().min(1).max(128).optional(),
+  }, args => bridge.setNativeRlMode(args));
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),

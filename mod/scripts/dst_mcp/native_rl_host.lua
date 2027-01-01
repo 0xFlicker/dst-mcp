@@ -1,0 +1,1341 @@
+-- Zero-Cheat DST Native RL v1.2 Live Client Host (`DST_MCP_NativeRlHost`):
+--   1. Runs at 10 Hz (0.1s cadence matching the simulator's 3-tick stride, configurable 5..20 Hz).
+--   2. Collects ONLY strictly client-visible state (replicas, tags, FindEntities<=34u,
+--      CanEntitySeePoint, Map:IsPassableAtPoint, GetLightAtPoint, GroundCreep:OnCreep,
+--      RoadManager:IsOnRoad, playeractionpicker) — ZERO hidden server internals.
+--   3. Sends JSON snapshots via ctx.http_post_act to the loopback serve.py policy server
+--      (which encodes bit-exact 2,347-float obs + 2,250-bit masks via libdst_rl).
+--   4. Dispatches GUID-addressed native DST client RPCs for all 9 verbs and exposes
+--      `native_rl.last_telemetry` for `recorder.lua` -> `dst-viewer convert`.
+
+local M = {}
+
+local DIAG = 0.7071067811865476
+local MAX_CLICK_RANGE = 64.0
+local RAY_RANGE = 20.0
+local ENTITY_OBS_RANGE = 34.0
+local RAY_DIRS = {
+    {1.0, 0.0},
+    {DIAG, DIAG},
+    {0.0, 1.0},
+    {-DIAG, DIAG},
+    {-1.0, 0.0},
+    {-DIAG, -DIAG},
+    {0.0, -1.0},
+    {DIAG, -DIAG},
+}
+local SEASON_INDEX = {autumn = 0, winter = 1, spring = 2, summer = 3}
+local FUEL_TAGS = {"BURNABLE", "CHEMICAL", "CAVE", "NIGHTMARE", "WORMLIGHT", "MAGIC", "USAGE"}
+local REPAIR_MODES = {"work", "health", "freshen", "finiteuses"}
+local REPAIR_MATS = {
+    "wood", "stone", "hay", "thulecite", "gem", "gears", "moonrock", "ice", "carrot",
+    "sculpture", "fossil", "moon_altar", "kelp", "shell", "nightmare", "dreadstone", "salt", "vitae",
+}
+local ANIM_PROBES = {
+    "atk_pre", "atk", "atk_pst", "atk_walk_pre", "atk_skid", "atk_collide", "attack",
+    "warrior_atk", "spit", "bite", "hit", "stun_pre", "stun_loop", "stun_pst",
+    "taunt", "sleep_loop", "run_loop", "walk_loop", "idle_loop", "idle", "death",
+}
+local WEB_RADIUS_BY_PREFAB = {
+    spiderden = 5.0,
+    spiderden_2 = 9.0,
+    spiderden_3 = 9.0,
+    spiderhole = 5.0,
+    dropperweb = 5.0,
+    sporecloud = 3.5,
+    spore_moon = 3.0,
+}
+
+function M.bind(ctx)
+    local G = ctx.G
+    local pcall, pairs, ipairs, type = G.pcall, G.pairs, G.ipairs, G.type
+    local tostring, tonumber, math, table, json = G.tostring, G.tonumber, G.math, G.table, G.json
+    local session = ctx.session
+    local now = ctx.now
+    local lifecycle = ctx.lifecycle
+    local report_error = ctx.report_error
+    local stop_player = ctx.stop_player
+    local native_rl = ctx.native_rl
+    local combat_rl = ctx.combat_rl
+    local rl_policy = ctx.rl_policy
+    local http_post_act = ctx.http_post_act
+    local http_url_valid = ctx.http_url_valid
+    local http_default_url = ctx.http_default_url
+
+    local function safe_call(fn, ...)
+        if type(fn) ~= "function" then return nil end
+        local ok, a, b, c = pcall(fn, ...)
+        if ok then return a, b, c end
+        return nil
+    end
+
+    local function has_tag(ent, tag)
+        if not (ent and ent.HasTag) then return false end
+        local ok, v = pcall(ent.HasTag, ent, tag)
+        return ok and v == true
+    end
+
+    local function r3(v)
+        if type(v) ~= "number" or v ~= v or v == math.huge or v == -math.huge then return 0 end
+        return math.floor(v * 1000 + 0.5) / 1000
+    end
+
+    local function clamp(v, lo, hi)
+        if v < lo then return lo end
+        if v > hi then return hi end
+        return v
+    end
+
+    local function is_lag_comp_confirmed_off(player)
+        if not (player and player:IsValid()) then return false end
+        local ctrl = player.components and player.components.playercontroller
+        if ctrl == nil then return false end
+        if ctrl.locomotor ~= nil then return false end
+        if G.Profile and type(G.Profile.GetMovementPredictionEnabled) == "function" then
+            local pred = safe_call(G.Profile.GetMovementPredictionEnabled, G.Profile)
+            if pred == true then return false end
+        end
+        return true
+    end
+
+    local function can_client_see_point(player, ex, ey, ez)
+        if player and type(player.CanEntitySeePoint) == "function" then
+            return safe_call(player.CanEntitySeePoint, player, ex, ey, ez) == true
+        end
+        if type(G.CanEntitySeePoint) == "function" then
+            return safe_call(G.CanEntitySeePoint, player, ex, ey, ez) == true
+        end
+        -- Fail closed when no client visibility predicate is available.
+        return false
+    end
+
+    local EXCLUDED_PREFABS = {
+        [""] = true,
+        world = true,
+        forest = true,
+        cave = true,
+        forest_network = true,
+        cave_network = true,
+        shard_network = true,
+    }
+
+    local function read_world_id()
+        if G.TheWorld and type(G.TheWorld.meta) == "table"
+            and type(G.TheWorld.meta.session_identifier) == "string"
+            and #G.TheWorld.meta.session_identifier > 0 then
+            return G.TheWorld.meta.session_identifier
+        end
+        if G.TheNet and type(G.TheNet.GetSessionIdentifier) == "function" then
+            local sid = safe_call(G.TheNet.GetSessionIdentifier, G.TheNet)
+            if type(sid) == "string" and #sid > 0 then return sid end
+        end
+        return nil
+    end
+
+    local function read_shard()
+        if not G.TheWorld then return nil end
+        return has_tag(G.TheWorld, "cave") and "caves" or "surface"
+    end
+
+    local function verify_bound_context(player)
+        if not (player and player:IsValid()) then return false end
+        if native_rl.bound_player == nil or player ~= native_rl.bound_player then return false end
+        if G.TheWorld == nil then return false end
+        local cur_world = read_world_id()
+        if cur_world == nil or native_rl.bound_world == nil or cur_world ~= native_rl.bound_world then
+            return false
+        end
+        local cur_shard = read_shard()
+        if cur_shard == nil or native_rl.bound_shard == nil or cur_shard ~= native_rl.bound_shard then
+            return false
+        end
+        return true
+    end
+
+    local function is_client_visible_entity(player, ent)
+        -- Mirrors sim_bridge.rs:1717-1850 exclusion rules 1:1 BEFORE entities or rays.
+        if not (ent and ent ~= player and ent ~= G.TheWorld and ent:IsValid() and ent.Transform) then
+            return false
+        end
+        if EXCLUDED_PREFABS[tostring(ent.prefab or "")] then return false end
+        if ent.parent ~= nil then return false end
+        if not (ent.entity and type(ent.entity.IsVisible) == "function"
+            and safe_call(ent.entity.IsVisible, ent.entity) == true) then
+            return false
+        end
+        if ent.entity.GetParent and safe_call(ent.entity.GetParent, ent.entity) ~= nil then
+            return false
+        end
+        local guid = tonumber(ent.GUID) or 0
+        if guid <= 0 then return false end
+        -- Require networked entity whenever TheNet is present (fail closed; never fail open on nil GetIsClient).
+        if G.TheNet ~= nil and ent.Network == nil then
+            return false
+        end
+        if has_tag(ent, "INLIMBO") or has_tag(ent, "FX") or has_tag(ent, "DECOR")
+            or has_tag(ent, "CLASSIFIED") or has_tag(ent, "NOCLICK") then
+            return false
+        end
+        local ex, ey, ez = ent.Transform:GetWorldPosition()
+        ey = tonumber(ey) or 0.0
+        return can_client_see_point(player, ex, ey, ez)
+    end
+
+    local function detect_entity_anim(ent)
+        local anim_state = ent and ent.AnimState
+        if not anim_state then return "", 0 end
+        local frame = 0
+        if anim_state.GetCurrentAnimationFrame then
+            local f = safe_call(anim_state.GetCurrentAnimationFrame, anim_state)
+            if type(f) == "number" and f >= 0 then frame = math.floor(f) end
+        end
+        if anim_state.IsCurrentAnimation then
+            for _, name in ipairs(ANIM_PROBES) do
+                if safe_call(anim_state.IsCurrentAnimation, anim_state, name) == true then
+                    return name, frame
+                end
+            end
+        end
+        return "", frame
+    end
+
+    local function read_item_pct(item)
+        if not (item and item:IsValid()) then return 1.0 end
+        local cls = item.replica and item.replica.inventoryitem and item.replica.inventoryitem.classified
+        if cls then
+            if cls.percentused and cls.percentused.value then
+                local pu = safe_call(cls.percentused.value, cls.percentused)
+                if type(pu) == "number" and pu <= 100 then
+                    return clamp(pu / 100.0, 0.0, 1.0)
+                end
+            end
+            if cls.perish and cls.perish.value then
+                local pe = safe_call(cls.perish.value, cls.perish)
+                if type(pe) == "number" and pe <= 62 then
+                    return clamp(pe / 62.0, 0.0, 1.0)
+                end
+            end
+        end
+        return 1.0
+    end
+
+    local function collect_fuel_tags(ent)
+        local fuel_tag = nil
+        local accepts = {}
+        for _, ft in ipairs(FUEL_TAGS) do
+            if not fuel_tag and has_tag(ent, ft .. "_fuel") then
+                fuel_tag = ft
+            end
+            if has_tag(ent, ft .. "_fueled") then
+                accepts[#accepts + 1] = ft
+            end
+        end
+        return fuel_tag, accepts
+    end
+
+    local function collect_repair_tags(ent)
+        local src, dst = {}, {}
+        for _, mat in ipairs(REPAIR_MATS) do
+            local rep_mat = has_tag(ent, "repairable_" .. mat)
+            for _, mode in ipairs(REPAIR_MODES) do
+                local key = mode .. "_" .. mat
+                if has_tag(ent, key) then
+                    src[#src + 1] = key
+                end
+                if rep_mat and has_tag(ent, mode .. "_repairable") then
+                    dst[#dst + 1] = key
+                end
+            end
+        end
+        return src, dst
+    end
+
+    local function build_inv_entry(player, item, slot_idx, has_torch_toss, has_active_item)
+        if not (item and item:IsValid()) then return nil end
+        local stk = item.replica and item.replica.stackable
+        local count = (stk and safe_call(stk.StackSize, stk)) or 1
+        local max_stack = (stk and safe_call(stk.MaxSize, stk)) or 1
+        local pct = read_item_pct(item)
+
+        local eq = item.replica and item.replica.equippable
+        local is_equippable = eq ~= nil or has_tag(item, "_equippable")
+        local equip_slot_str = nil
+        if eq and eq.EquipSlot then
+            local es = safe_call(eq.EquipSlot, eq)
+            if type(es) == "string" then equip_slot_str = es end
+        end
+        if not equip_slot_str then
+            if slot_idx == 0 then equip_slot_str = "hands"
+            elseif slot_idx == 1 then equip_slot_str = "head"
+            elseif slot_idx == 2 then equip_slot_str = "body" end
+        end
+        local prevent_unequipping = eq and eq.ShouldPreventUnequipping
+            and (safe_call(eq.ShouldPreventUnequipping, eq) == true) or false
+        local equip_restricted = eq and eq.IsRestricted
+            and (safe_call(eq.IsRestricted, eq, player) == true) or false
+
+        local is_edible = has_tag(item, "edible_VEGGIE") or has_tag(item, "edible_MEAT")
+            or has_tag(item, "edible_GOODIES") or has_tag(item, "edible_SEEDS")
+            or has_tag(item, "edible_HORRIBLE") or has_tag(item, "edible_GENERIC")
+        local food_type = nil
+        if has_tag(item, "edible_MEAT") or has_tag(item, "edible_HORRIBLE") then
+            food_type = "MEAT"
+        elseif has_tag(item, "edible_VEGGIE") or has_tag(item, "edible_SEEDS") then
+            food_type = "VEGGIE"
+        elseif has_tag(item, "edible_GOODIES") then
+            food_type = "GOODIES"
+        elseif is_edible then
+            food_type = "OTHER"
+        end
+
+        local tool_mask = 0
+        if has_tag(item, "CHOP_tool") then tool_mask = tool_mask + 1 end
+        if has_tag(item, "MINE_tool") then tool_mask = tool_mask + 2 end
+        if has_tag(item, "DIG_tool") then tool_mask = tool_mask + 4 end
+        if has_tag(item, "HAMMER_tool") then tool_mask = tool_mask + 8 end
+        if has_tag(item, "NET_tool") then tool_mask = tool_mask + 16 end
+
+        local light_active, light_radius = false, 0.0
+        if item.Light and safe_call(item.Light.IsEnabled, item.Light) == true then
+            local lr = safe_call(item.Light.GetCalculatedRadius, item.Light)
+            if type(lr) == "number" and lr > 0 then
+                light_active = true
+                light_radius = lr
+            end
+        end
+
+        local fuel_tag, accepts_fuel_tags = collect_fuel_tags(item)
+        local repair_src, repair_dst = collect_repair_tags(item)
+        local is_wet_fuel = has_tag(item, "wet") or (item.GetIsWet and safe_call(item.GetIsWet, item) == true) or false
+        local can_toss_torch = has_tag(item, "torch") and has_tag(item, "special_action_toss")
+            and not has_tag(item, "fueldepleted")
+        local toss_target = nil
+
+        local equip_action = nil
+        if slot_idx < 3 then
+            if not prevent_unequipping then equip_action = "UNEQUIP" end
+        elseif is_equippable and not equip_restricted then
+            equip_action = "EQUIP"
+        end
+
+        local use_action = nil
+        local healer_hp = 0.0
+        if has_tag(item, "healer") or item.prefab == "healingsalve" or item.prefab == "bandage" then
+            healer_hp = item.prefab == "bandage" and 30.0 or 20.0
+            use_action = "HEAL"
+        elseif is_edible then
+            use_action = "EAT"
+        elseif has_tag(item, "flute") or item.prefab == "panflute" then
+            use_action = "PLAY"
+        elseif slot_idx == 0 and has_torch_toss and not has_active_item and can_toss_torch and pct > 0 then
+            local px, _, pz = player.Transform:GetWorldPosition()
+            local rot_rad = math.rad((safe_call(player.Transform.GetRotation, player.Transform) or 0))
+            local tx = px + math.cos(rot_rad) * 3.0
+            local tz = pz - math.sin(rot_rad) * 3.0
+            local wmap = G.TheWorld and G.TheWorld.Map
+            if not (wmap and wmap.IsPassableAtPoint) or safe_call(wmap.IsPassableAtPoint, wmap, tx, 0, tz) == true then
+                use_action = "TOSS"
+                toss_target = {r3(tx), r3(tz)}
+            end
+        elseif slot_idx < 3 and has_tag(item, "turnedon") then
+            use_action = "TURNOFF"
+        elseif slot_idx < 3 and has_tag(item, "turnedoff") then
+            use_action = "TURNON"
+        end
+
+        return {
+            slot = slot_idx,
+            guid = tonumber(item.GUID) or 0,
+            prefab = tostring(item.prefab or ""),
+            count = math.max(1, math.floor(tonumber(count) or 1)),
+            max_stack = math.max(1, math.floor(tonumber(max_stack) or 1)),
+            pct = r3(pct),
+            is_edible = is_edible,
+            food_type = food_type,
+            is_meat_aggro = (food_type == "MEAT"),
+            is_fast_eat = has_tag(item, "quickeat"),
+            eat_hp = 0.0,
+            eat_hunger = 0.0,
+            eat_sanity = 0.0,
+            healer_hp = healer_hp,
+            is_equippable = is_equippable,
+            equip_slot = equip_slot_str,
+            weapon_dmg = 0.0,
+            weapon_range = 0.0,
+            armor_absorb = 0.0,
+            speed_mult = 1.0,
+            tool_mask = tool_mask,
+            light_active = light_active,
+            light_radius = r3(light_radius),
+            fuel_tag = fuel_tag,
+            fuel_value = fuel_tag and 45.0 or 0.0,
+            accepts_fuel_tags = accepts_fuel_tags,
+            is_wet_fuel = is_wet_fuel,
+            cannot_drop = has_tag(item, "cannotdrop"),
+            prevent_unequipping = prevent_unequipping,
+            equip_restricted = equip_restricted,
+            has_nightvision = has_tag(item, "nightvision"),
+            can_repair = #repair_src > 0,
+            repair_source_tags = repair_src,
+            is_repairable = #repair_dst > 0,
+            repair_target_tags = repair_dst,
+            can_sew = has_tag(item, "sewing"),
+            is_sewable = has_tag(item, "needssewing"),
+            can_cook_item = has_tag(item, "cookable"),
+            can_deploy = has_tag(item, "deployable"),
+            can_toss_torch = can_toss_torch,
+            toss_target = toss_target,
+            equip_action = equip_action,
+            use_action = use_action,
+        }
+    end
+
+    local function compute_rays(px, pz, obstacles, hazards, has_nv, inked)
+        local wmap = G.TheWorld and G.TheWorld.Map
+        local creep = G.TheWorld and G.TheWorld.GroundCreep
+        local sim = G.TheSim
+        local clr8, light8, web8 = {}, {}, {}
+
+        local function point_in_web(sx, sz)
+            if creep and creep.OnCreep and safe_call(creep.OnCreep, creep, sx, 0, sz) == true then
+                return true
+            end
+            for i = 1, #hazards do
+                local h = hazards[i]
+                local dx, dz = sx - h[1], sz - h[2]
+                if dx * dx + dz * dz <= h[3] * h[3] then return true end
+            end
+            return false
+        end
+
+        local standing_on_web = point_in_web(px, pz)
+        for k = 1, 8 do
+            local ux, uz = RAY_DIRS[k][1], RAY_DIRS[k][2]
+            -- clr8: 40 half-unit samples (0.5..20u) matching zero_cheat.rs::compute_clr8
+            local c_dist = RAY_RANGE
+            for s = 1, 40 do
+                local d = s * 0.5
+                local sx, sz = px + ux * d, pz + uz * d
+                if wmap and wmap.IsPassableAtPoint and safe_call(wmap.IsPassableAtPoint, wmap, sx, 0, sz) == false then
+                    c_dist = math.max(0.0, d - 0.5)
+                    break
+                end
+                local hit = false
+                for j = 1, #obstacles do
+                    local o = obstacles[j]
+                    local r = math.max(o[3], 0.5)
+                    local dx, dz = sx - o[1], sz - o[2]
+                    if dx * dx + dz * dz < r * r then hit = true; break end
+                end
+                if hit then
+                    c_dist = math.max(0.0, d - 0.5)
+                    break
+                end
+            end
+            clr8[k] = r3(c_dist)
+
+            -- light8: 20 one-unit samples (1..20u) matching zero_cheat.rs::compute_light8_with_vision
+            if inked then
+                light8[k] = 0.0
+            elseif has_nv then
+                light8[k] = 1.0
+            else
+                local lit_w, tot_w = 0.0, 0.0
+                for s = 1, 20 do
+                    local w = 1.0 / (1.0 + 0.1 * s)
+                    tot_w = tot_w + w
+                    local lv = sim and sim.GetLightAtPoint
+                        and safe_call(sim.GetLightAtPoint, sim, px + ux * s, 0, pz + uz * s)
+                    if type(lv) == "number" and lv > 0.0 then
+                        lit_w = lit_w + w
+                    end
+                end
+                light8[k] = tot_w > 0 and r3(clamp(lit_w / tot_w, 0.0, 1.0)) or 0.0
+            end
+
+            -- web8: 40 half-unit samples matching zero_cheat.rs::compute_web8
+            if standing_on_web then
+                web8[k] = 0.0
+            else
+                local w_dist = RAY_RANGE
+                for s = 1, 40 do
+                    local d = s * 0.5
+                    if point_in_web(px + ux * d, pz + uz * d) then
+                        w_dist = math.max(0.0, d - 0.5)
+                        break
+                    end
+                end
+                web8[k] = r3(clamp(w_dist / RAY_RANGE, 0.0, 1.0))
+            end
+        end
+        return clr8, light8, web8
+    end
+
+    local function build_client_snapshot(req_seq)
+        local player = G.ThePlayer
+        if not (player and player:IsValid() and player.Transform) then return nil end
+        local px, py, pz = player.Transform:GetWorldPosition()
+        py = tonumber(py) or 0.0
+        local t = now()
+        local vx, vz = 0.0, 0.0
+        if native_rl.prev_pos and native_rl.prev_pos_t and t > native_rl.prev_pos_t then
+            local dt = t - native_rl.prev_pos_t
+            if dt > 0.005 and dt < 1.0 then
+                vx = (px - native_rl.prev_pos[1]) / dt
+                vz = (pz - native_rl.prev_pos[2]) / dt
+            end
+        end
+        native_rl.prev_pos = {px, pz}
+        native_rl.prev_pos_t = t
+
+        local rot_deg = safe_call(player.Transform.GetRotation, player.Transform) or 0.0
+        local hr = player.replica and player.replica.health
+        local hp = (hr and safe_call(hr.GetCurrent, hr)) or 150.0
+        local hp_max = (hr and safe_call(hr.Max, hr)) or 150.0
+        local hu = player.replica and player.replica.hunger
+        local hunger = (hu and safe_call(hu.GetCurrent, hu)) or 150.0
+        local hunger_max = (hu and safe_call(hu.Max, hu)) or 150.0
+        local sa = player.replica and player.replica.sanity
+        local sanity = (sa and safe_call(sa.GetCurrent, sa)) or 200.0
+        local sanity_max = (sa and safe_call(sa.Max, sa)) or 200.0
+        local mr = player.replica and player.replica.moisture
+        local wet_pct = (mr and safe_call(mr.GetMoisturePercent, mr)) or 0.0
+        local temp = (player.GetTemperature and safe_call(player.GetTemperature, player)) or 25.0
+
+        local is_ghost = has_tag(player, "playerghost")
+        local alive = (not is_ghost) and (hp > 0)
+        local in_light = true
+        local light_val = 1.0
+        if player.LightWatcher then
+            local il = safe_call(player.LightWatcher.IsInLight, player.LightWatcher)
+            if type(il) == "boolean" then in_light = il end
+            local lv = safe_call(player.LightWatcher.GetLightValue, player.LightWatcher)
+            if type(lv) == "number" then light_val = lv end
+        end
+        if in_light then
+            native_rl.darkness_ticks = 0
+        else
+            native_rl.darkness_ticks = (native_rl.darkness_ticks or 0) + 3
+        end
+        local pv = player.components and player.components.playervision
+        local has_nv = (pv and pv.HasNightVision and safe_call(pv.HasNightVision, pv) == true) or false
+        local inked = has_tag(player, "inked")
+        local in_storm_without_vision = false
+        if player.GetStormLevel then
+            local sl = safe_call(player.GetStormLevel, player)
+            if type(sl) == "number" and sl >= 0.5 and not (pv and pv.HasGoggleVision and safe_call(pv.HasGoggleVision, pv) == true) then
+                in_storm_without_vision = true
+            end
+        end
+        local rider = player.replica and player.replica.rider
+        local is_riding = (rider and rider.IsRiding and safe_call(rider.IsRiding, rider) == true) or false
+        local inv_rep = player.replica and player.replica.inventory
+        local is_heavy_lifting = (inv_rep and inv_rep.IsHeavyLifting and safe_call(inv_rep.IsHeavyLifting, inv_rep) == true) or false
+        local has_active_item = (inv_rep and inv_rep.GetActiveItem and safe_call(inv_rep.GetActiveItem, inv_rep) ~= nil) or false
+        local stu = player.components and player.components.skilltreeupdater
+        local has_torch_toss = (stu and stu.IsActivated and safe_call(stu.IsActivated, stu, "wilson_torch_7") == true) or false
+        local builder = player.replica and player.replica.builder
+        local builder_busy = (builder and builder.IsBusy and safe_call(builder.IsBusy, builder) == true) or false
+
+        -- Track client-visible HP damage honestly. Do NOT infer Charlie hits from generic
+        -- HP drops in darkness (enemy attacks in dark areas are not Charlie strikes).
+        if native_rl.last_hp ~= nil and hp < native_rl.last_hp - 0.01 then
+            local dmg = native_rl.last_hp - hp
+            native_rl.damage_taken = (native_rl.damage_taken or 0) + dmg
+            native_rl.hits_taken = (native_rl.hits_taken or 0) + 1
+        end
+        native_rl.last_hp = hp
+
+        -- Inventory: fixed 32 slots (0=hands, 1=head, 2=body, 3..17=main, 18..31=overflow)
+        local inv_list = {}
+        local equipped_tool_mask = 0
+        local free_main, free_overflow, has_overflow = 0, 0, false
+        if inv_rep then
+            local eq_map = {
+                {G.EQUIPSLOTS and G.EQUIPSLOTS.HANDS or "hands", 0},
+                {G.EQUIPSLOTS and G.EQUIPSLOTS.HEAD or "head", 1},
+                {G.EQUIPSLOTS and G.EQUIPSLOTS.BODY or "body", 2},
+            }
+            local body_item = nil
+            for _, pair in ipairs(eq_map) do
+                local it = inv_rep.GetEquippedItem and safe_call(inv_rep.GetEquippedItem, inv_rep, pair[1])
+                if it and it:IsValid() then
+                    if pair[2] == 2 then body_item = it end
+                    local row = build_inv_entry(player, it, pair[2], has_torch_toss, has_active_item)
+                    if row then
+                        inv_list[#inv_list + 1] = row
+                        if pair[2] == 0 then equipped_tool_mask = row.tool_mask end
+                    end
+                end
+            end
+            local main_items = (inv_rep.GetItems and safe_call(inv_rep.GetItems, inv_rep)) or {}
+            local num_main = (inv_rep.GetNumSlots and safe_call(inv_rep.GetNumSlots, inv_rep)) or 15
+            for s = 1, math.min(15, num_main) do
+                local it = main_items[s]
+                if it and it:IsValid() then
+                    local row = build_inv_entry(player, it, 2 + s, has_torch_toss, has_active_item)
+                    if row then inv_list[#inv_list + 1] = row end
+                else
+                    free_main = free_main + 1
+                end
+            end
+            local ov_cont = body_item and body_item.replica and body_item.replica.container
+            if ov_cont and ov_cont.GetItems then
+                has_overflow = true
+                local ov_items = safe_call(ov_cont.GetItems, ov_cont) or {}
+                local num_ov = (ov_cont.GetNumSlots and safe_call(ov_cont.GetNumSlots, ov_cont)) or 0
+                for s = 1, math.min(14, num_ov) do
+                    local it = ov_items[s]
+                    if it and it:IsValid() then
+                        local row = build_inv_entry(player, it, 17 + s, has_torch_toss, has_active_item)
+                        if row then inv_list[#inv_list + 1] = row end
+                    else
+                        free_overflow = free_overflow + 1
+                    end
+                end
+            end
+        end
+
+        -- Entities within 34.0u 3D sphere passing CanEntitySeePoint
+        local entities_list = {}
+        local obstacles = {}
+        local hazards = {}
+        local raw_ents = (G.TheSim and G.TheSim.FindEntities and safe_call(
+            G.TheSim.FindEntities, G.TheSim, px, py, pz, ENTITY_OBS_RANGE, nil,
+            {"FX", "DECOR", "INLIMBO", "NOCLICK", "CLASSIFIED"}
+        )) or {}
+        local picker = player.components and player.components.playeractionpicker
+        local vel_cache = native_rl.vel_cache or {}
+        local next_vel = {}
+
+        for _, ent in ipairs(raw_ents) do
+            if is_client_visible_entity(player, ent) then
+                local ex, ey, ez = ent.Transform:GetWorldPosition()
+                ey = tonumber(ey) or 0.0
+                do
+                    local guid = tonumber(ent.GUID) or 0
+                    local evx, evz = 0.0, 0.0
+                    local prev = vel_cache[guid]
+                    if prev and t > prev[3] then
+                        local dt = t - prev[3]
+                        if dt > 0.005 and dt < 1.0 then
+                            evx = (ex - prev[1]) / dt
+                            evz = (ez - prev[2]) / dt
+                        end
+                    end
+                    next_vel[guid] = {ex, ez, t}
+
+                    local phys_radius = 0.5
+                    if ent.Physics and ent.Physics.GetRadius then
+                        local pr = safe_call(ent.Physics.GetRadius, ent.Physics)
+                        if type(pr) == "number" and pr > 0 then phys_radius = pr end
+                    end
+                    local is_obstacle = has_tag(ent, "wall") or has_tag(ent, "blocker")
+                        or has_tag(ent, "charge_barrier") or has_tag(ent, "tree") or has_tag(ent, "boulder")
+                    if is_obstacle and phys_radius > 0 then
+                        obstacles[#obstacles + 1] = {ex, ez, math.max(phys_radius, 0.5)}
+                    end
+
+                    local anim, anim_frame = detect_entity_anim(ent)
+                    local is_monster = has_tag(ent, "monster")
+                    local is_epic = has_tag(ent, "epic")
+                    local is_hostile = has_tag(ent, "hostile") or is_monster or is_epic
+                    local has_combat = has_tag(ent, "_combat")
+                    local crep = ent.replica and ent.replica.combat
+                    local is_aggroed = has_combat and crep and crep.GetTarget
+                        and (safe_call(crep.GetTarget, crep) == player) or false
+                    local is_dead = has_tag(ent, "isdead") or has_tag(ent, "corpse") or anim == "death"
+                    local has_inv_tag = has_tag(ent, "_inventoryitem")
+                    local inv_item_rep = ent.replica and ent.replica.inventoryitem
+                    local is_inventoryitem = has_inv_tag
+                        and (not (inv_item_rep and inv_item_rep.CanBePickedUp)
+                             or safe_call(inv_item_rep.CanBePickedUp, inv_item_rep, player) == true)
+                    local is_pickable = has_tag(ent, "pickable")
+                    local can_chop = has_tag(ent, "CHOP_workable")
+                    local can_mine = has_tag(ent, "MINE_workable")
+                    local can_dig = has_tag(ent, "DIG_workable")
+                    local can_hammer = has_tag(ent, "HAMMER_workable")
+                    local is_workable = can_chop or can_mine or can_dig or can_hammer
+                    local is_structure = has_tag(ent, "structure")
+                    local is_container = has_tag(ent, "_container") or has_tag(ent, "chest")
+                    local is_cooker = has_tag(ent, "cooker") or has_tag(ent, "campfire")
+                    local is_fire = has_tag(ent, "fire")
+                    local is_cooker_or_fire = is_cooker or is_fire
+                    local is_hazard = has_tag(ent, "web") or has_tag(ent, "hazard")
+                        or ent.prefab == "dropperweb" or ent.prefab == "sporecloud"
+                        or ent.prefab == "spore_moon" or (is_fire and not is_cooker)
+
+                    local light_radius = 0.0
+                    if ent.Light and safe_call(ent.Light.IsEnabled, ent.Light) == true then
+                        local lr = safe_call(ent.Light.GetCalculatedRadius, ent.Light)
+                        if type(lr) == "number" and lr > 0 then light_radius = lr end
+                    end
+                    local effect_radius = WEB_RADIUS_BY_PREFAB[ent.prefab] or phys_radius
+                    if is_hazard and effect_radius > 0 then
+                        hazards[#hazards + 1] = {ex, ez, effect_radius}
+                    end
+
+                    local _, ent_accepts_fuel = collect_fuel_tags(ent)
+                    local _, ent_repair_dst = collect_repair_tags(ent)
+
+                    local primary_action, secondary_action = nil, nil
+                    if picker and picker.GetLeftClickActions then
+                        local lacts = safe_call(picker.GetLeftClickActions, picker, G.Vector3(ex, ey, ez), ent)
+                        if type(lacts) == "table" and lacts[1] and lacts[1].action and lacts[1].action.id then
+                            local aid = lacts[1].action.id
+                            if aid ~= "WALKTO" and aid ~= "LOOKAT" then primary_action = aid end
+                        end
+                    end
+                    if picker and picker.GetRightClickActions then
+                        local racts = safe_call(picker.GetRightClickActions, picker, G.Vector3(ex, ey, ez), ent)
+                        if type(racts) == "table" and racts[1] and racts[1].action and racts[1].action.id then
+                            local aid = racts[1].action.id
+                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and aid ~= primary_action then
+                                secondary_action = aid
+                            end
+                        end
+                    end
+                    if not primary_action then
+                        local attackable = has_combat and not is_dead and not has_tag(ent, "noattack")
+                            and not has_tag(ent, "notarget") and not has_tag(ent, "invisible")
+                        if attackable and (is_hostile or is_aggroed) then
+                            primary_action = "ATTACK"
+                        elseif is_inventoryitem and not is_structure then
+                            primary_action = "PICKUP"
+                        elseif is_pickable then
+                            primary_action = "PICK"
+                        elseif can_chop and (equipped_tool_mask % 2 >= 1) then
+                            primary_action = "CHOP"
+                        elseif can_mine and (math.floor(equipped_tool_mask / 2) % 2 >= 1) then
+                            primary_action = "MINE"
+                        elseif can_dig and (math.floor(equipped_tool_mask / 4) % 2 >= 1) then
+                            primary_action = "DIG"
+                        elseif can_hammer and (math.floor(equipped_tool_mask / 8) % 2 >= 1) then
+                            primary_action = "HAMMER"
+                        elseif is_container then
+                            primary_action = "RUMMAGE"
+                        elseif attackable then
+                            primary_action = "ATTACK"
+                        end
+                    end
+
+                    entities_list[#entities_list + 1] = {
+                        guid = guid,
+                        prefab = tostring(ent.prefab or ""),
+                        anim = anim,
+                        anim_frame = anim_frame,
+                        x = r3(ex),
+                        y = r3(ey),
+                        z = r3(ez),
+                        vx = r3(evx),
+                        vz = r3(evz),
+                        rot_deg = r3(safe_call(ent.Transform.GetRotation, ent.Transform) or 0.0),
+                        phys_radius = r3(phys_radius),
+                        moving = (evx * evx + evz * evz) > 0.04,
+                        attacking = has_tag(ent, "attack") or anim == "atk" or anim == "atk_pre" or anim == "attack",
+                        is_dead_or_corpse = is_dead,
+                        is_hostile = is_hostile,
+                        is_aggroed = is_aggroed,
+                        has_combat = has_combat,
+                        is_monster = is_monster,
+                        is_epic = is_epic,
+                        is_character_or_player = has_tag(ent, "character") or has_tag(ent, "player"),
+                        is_inventoryitem = is_inventoryitem,
+                        is_pickable = is_pickable,
+                        is_workable = is_workable,
+                        is_structure = is_structure,
+                        is_container = is_container,
+                        is_cooker_or_fire = is_cooker_or_fire,
+                        accepts_fuel_tags = ent_accepts_fuel,
+                        repair_target_tags = ent_repair_dst,
+                        is_sewable = has_tag(ent, "needssewing"),
+                        light_radius = r3(light_radius),
+                        effect_radius = r3(effect_radius),
+                        is_obstacle = is_obstacle,
+                        is_hazard_or_web = is_hazard,
+                        primary_action = primary_action,
+                        secondary_action = secondary_action,
+                        is_charge_barrier = has_tag(ent, "charge_barrier"),
+                        has_inventoryitem_tag = has_inv_tag,
+                        is_trader = has_tag(ent, "trader"),
+                    }
+                    if #entities_list >= 256 then break end
+                end
+            end
+        end
+        native_rl.vel_cache = next_vel
+
+        -- Recipes: strictly menu-craftable (placer == nil) known or buildable recipes
+        local recipes_list = {}
+        if builder and type(G.AllRecipes) == "table" then
+            for rname, rec in pairs(G.AllRecipes) do
+                if type(rec) == "table" and rec.placer == nil and type(rname) == "string" and #rname > 0 then
+                    local knows = builder.KnowsRecipe and (safe_call(builder.KnowsRecipe, builder, rname) == true) or false
+                    local can_build = (not builder_busy) and builder.CanBuild
+                        and (safe_call(builder.CanBuild, builder, rname) == true) or false
+                    if knows or can_build then
+                        recipes_list[#recipes_list + 1] = {
+                            name = rname,
+                            can_build = can_build,
+                            knows_recipe = knows,
+                            sortkey = tonumber(rec.sortkey) or 0,
+                            num_ingredients = type(rec.ingredients) == "table" and #rec.ingredients or 0,
+                            is_light_or_fire = (rname == "torch" or rname == "campfire" or rname == "firepit" or rname == "lantern"),
+                            is_tool_or_weapon = (rname == "axe" or rname == "pickaxe" or rname == "spear" or rname == "hambat" or rname == "hammer"),
+                            is_armor = (rname == "armorwood" or rname == "footballhat" or rname == "armorgrass"),
+                            is_structure_or_survival = (rname == "rope" or rname == "boards" or rname == "healingsalve" or rname == "bandage"),
+                        }
+                    end
+                end
+            end
+        end
+
+        local clr8, light8, web8 = compute_rays(px, pz, obstacles, hazards, has_nv, inked)
+        local wst = G.TheWorld and G.TheWorld.state or {}
+        local on_web = (G.TheWorld and G.TheWorld.GroundCreep and G.TheWorld.GroundCreep.OnCreep
+            and safe_call(G.TheWorld.GroundCreep.OnCreep, G.TheWorld.GroundCreep, px, 0, pz) == true) or false
+        local on_road = (G.RoadManager and G.RoadManager.IsOnRoad
+            and safe_call(G.RoadManager.IsOnRoad, G.RoadManager, px, 0, pz) == true) or false
+
+        local designated = {}
+        for _, tid in ipairs(native_rl.target_ids or {}) do
+            local n = tonumber(tid)
+            if n and n > 0 then designated[#designated + 1] = math.floor(n) end
+        end
+
+        local seq_num = tonumber(req_seq)
+        if seq_num == nil then seq_num = native_rl.req_seq or 0 end
+
+        return {
+            session = session,
+            activation_id = native_rl.activation_id or "default",
+            step = seq_num,
+            tick = seq_num * 3,
+            sim_t = r3(t),
+            reset_hidden = (seq_num == 0),
+            task = {
+                mode = tonumber(native_rl.task_mode) or 3,
+                waypoint = native_rl.waypoint,
+                designated_guids = designated,
+            },
+            player = {
+                guid = tonumber(player.GUID) or 0,
+                x = r3(px),
+                y = r3(py),
+                z = r3(pz),
+                vx = r3(vx),
+                vz = r3(vz),
+                rot_deg = r3(rot_deg),
+                hp = r3(hp),
+                hp_max = r3(hp_max),
+                hunger = r3(hunger),
+                hunger_max = r3(hunger_max),
+                sanity = r3(sanity),
+                sanity_max = r3(sanity_max),
+                wet_pct = r3(clamp(wet_pct, 0.0, 1.0)),
+                temperature = r3(temp),
+                alive = alive,
+                is_ghost = is_ghost,
+                moving = has_tag(player, "moving"),
+                busy = has_tag(player, "busy"),
+                attacking = has_tag(player, "attack"),
+                electrocuted = has_tag(player, "electrocute"),
+                frozen = has_tag(player, "frozen"),
+                on_web = on_web,
+                on_road = on_road,
+                fire_dmg = has_tag(player, "fire"),
+                has_active_item = has_active_item,
+                free_main_slots = free_main,
+                free_overflow_slots = free_overflow,
+                has_overflow_container = has_overflow,
+                in_light = in_light,
+                light_val = r3(light_val),
+                darkness_ticks = native_rl.darkness_ticks or 0,
+                has_nightvision = has_nv,
+                inked = inked,
+                in_storm_without_vision = in_storm_without_vision,
+                is_riding = is_riding,
+                is_heavy_lifting = is_heavy_lifting,
+                has_torch_toss = has_torch_toss,
+                builder_busy = builder_busy,
+                has_pending_inv_rpc = false,
+            },
+            world = {
+                is_day = wst.isday == true,
+                is_dusk = wst.isdusk == true,
+                is_night = wst.isnight == true,
+                time_in_phase = r3(tonumber(wst.timeinphase) or 0.0),
+                cycles = math.floor(tonumber(wst.cycles) or 0),
+                is_caves = (G.TheWorld and has_tag(G.TheWorld, "cave")) or false,
+                season_index = SEASON_INDEX[tostring(wst.season or "autumn")] or 0,
+                is_raining = wst.israining == true,
+                clr8 = clr8,
+                light8 = light8,
+                web8 = web8,
+            },
+            inv = inv_list,
+            entities = entities_list,
+            recipes = recipes_list,
+        }
+    end
+
+    local function clamp_click(px, pz, tx, tz)
+        local dx, dz = tx - px, tz - pz
+        local d = math.sqrt(dx * dx + dz * dz)
+        if d > MAX_CLICK_RANGE and d > 1e-6 then
+            local s = (MAX_CLICK_RANGE - 0.1) / d
+            return px + dx * s, pz + dz * s
+        end
+        return tx, tz
+    end
+
+    local function dispatch_action(resp)
+        if not (G.SendRPCToServer and G.RPC and G.ACTIONS) then return end
+        local player = G.ThePlayer
+        if not (player and player:IsValid() and player.Transform) then return end
+        local d = resp and resp.dispatch
+        if type(d) ~= "table" then return end
+
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local verb = tonumber(d.verb) or 0
+        local move_active = d.move_active == true
+        local move_dir = tonumber(d.move_dir) or 0
+
+        if move_active then
+            if move_dir ~= 0 then
+                local dx, dz = tonumber(d.move_dx) or 0.0, tonumber(d.move_dz) or 0.0
+                if native_rl.last_move ~= move_dir or not has_tag(player, "moving") then
+                    G.SendRPCToServer(G.RPC.DirectWalking, dx, dz)
+                end
+                native_rl.last_move = move_dir
+            else
+                if native_rl.last_move ~= 0 or has_tag(player, "moving") then
+                    G.SendRPCToServer(G.RPC.StopWalking)
+                end
+                native_rl.last_move = 0
+            end
+        else
+            -- Buffered verbs (1,2,4,6,7,8): stop walking first so DirectWalking never cancels RPC.
+            if native_rl.last_move ~= 0 then
+                G.SendRPCToServer(G.RPC.StopWalking)
+                native_rl.last_move = 0
+            end
+        end
+
+        local ents = G.Ents or {}
+        local act_code = type(d.action_code) == "string" and d.action_code or nil
+        local act_obj = act_code and G.ACTIONS[act_code] or nil
+
+        if verb == 1 then -- WORLD_PRIMARY
+            local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
+            if target and target:IsValid() and target.Transform and act_obj then
+                local tx, _, tz = target.Transform:GetWorldPosition()
+                local cx, cz = clamp_click(px, pz, tx, tz)
+                local mod = (act_code == "ATTACK") and 2 or 0
+                G.SendRPCToServer(G.RPC.LeftClick, act_obj.code, cx, cz, target, true, mod, nil, nil, nil, false)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        elseif verb == 2 then -- WORLD_SECONDARY
+            local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
+            if target and target:IsValid() and target.Transform and act_obj then
+                local tx, _, tz = target.Transform:GetWorldPosition()
+                local cx, cz = clamp_click(px, pz, tx, tz)
+                G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, target, nil, true, 0, nil, nil, nil, false)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        elseif verb == 3 then -- INV_EQUIP (instant)
+            local item = d.src_guid and ents[tonumber(d.src_guid)] or nil
+            if item and item:IsValid() and act_obj and G.RPC.UseItemFromInvTile then
+                G.SendRPCToServer(G.RPC.UseItemFromInvTile, act_obj.code, item)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        elseif verb == 4 then -- INV_USE (buffered)
+            if act_code == "TOSS" and type(d.toss_target) == "table" and G.ACTIONS.TOSS then
+                local cx, cz = clamp_click(px, pz, tonumber(d.toss_target[1]) or px, tonumber(d.toss_target[2]) or pz)
+                G.SendRPCToServer(G.RPC.RightClick, G.ACTIONS.TOSS.code, cx, cz, nil, nil, true, 0, nil, nil, nil, false)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            else
+                local item = d.src_guid and ents[tonumber(d.src_guid)] or nil
+                if item and item:IsValid() and act_obj and G.RPC.UseItemFromInvTile then
+                    G.SendRPCToServer(G.RPC.UseItemFromInvTile, act_obj.code, item)
+                    native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+                end
+            end
+        elseif verb == 5 then -- INV_DROP (instant)
+            local item = d.src_guid and ents[tonumber(d.src_guid)] or nil
+            if item and item:IsValid() and G.RPC.DropItemFromInvTile then
+                G.SendRPCToServer(G.RPC.DropItemFromInvTile, item, false)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        elseif verb == 6 then -- INV_APPLY_INV (buffered)
+            local src_item = d.src_guid and ents[tonumber(d.src_guid)] or nil
+            local dst_item = d.dst_guid and ents[tonumber(d.dst_guid)] or nil
+            if src_item and src_item:IsValid() and dst_item and dst_item:IsValid()
+                and act_obj and G.RPC.ControllerUseItemOnItemFromInvTile then
+                G.SendRPCToServer(G.RPC.ControllerUseItemOnItemFromInvTile, act_obj.code, dst_item, src_item)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        elseif verb == 7 then -- INV_APPLY_WORLD (buffered)
+            local src_item = d.src_guid and ents[tonumber(d.src_guid)] or nil
+            local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
+            if src_item and src_item:IsValid() and target and target:IsValid()
+                and act_obj and G.RPC.ControllerUseItemOnSceneFromInvTile then
+                G.SendRPCToServer(G.RPC.ControllerUseItemOnSceneFromInvTile, act_obj.code, src_item, target)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        elseif verb == 8 then -- CRAFT (buffered)
+            local rec = type(d.recipe) == "string" and G.AllRecipes and G.AllRecipes[d.recipe] or nil
+            if rec and rec.rpc_id and G.RPC.MakeRecipeFromMenu then
+                G.SendRPCToServer(G.RPC.MakeRecipeFromMenu, rec.rpc_id)
+                native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
+            end
+        end
+    end
+
+    local function update_target_status()
+        local ids = native_rl.target_ids or {}
+        local ents = G.Ents or {}
+        local seen_dead = native_rl.seen_dead_targets or {}
+        native_rl.seen_dead_targets = seen_dead
+        local alive_n, dead_n = 0, 0
+        local confirmed_dead = {}
+        for _, tid in ipairs(ids) do
+            local key = tostring(tid)
+            local num_id = tonumber(tid)
+            local ent = num_id and ents[num_id] or nil
+            if ent and ent:IsValid() then
+                local anim = ""
+                if ent.AnimState and ent.AnimState.IsCurrentAnimation
+                    and safe_call(ent.AnimState.IsCurrentAnimation, ent.AnimState, "death") == true then
+                    anim = "death"
+                end
+                if has_tag(ent, "isdead") or has_tag(ent, "corpse") or anim == "death" then
+                    seen_dead[key] = true
+                    dead_n = dead_n + 1
+                    confirmed_dead[#confirmed_dead + 1] = key
+                else
+                    alive_n = alive_n + 1
+                end
+            elseif seen_dead[key] then
+                dead_n = dead_n + 1
+                confirmed_dead[#confirmed_dead + 1] = key
+            end
+        end
+        return #ids, alive_n, dead_n, confirmed_dead
+    end
+
+    local function build_receipt(reason)
+        native_rl.receipt_seq = (native_rl.receipt_seq or 0) + 1
+        local t_total, t_alive, t_dead, t_dead_ids = update_target_status()
+        return {
+            seq = native_rl.receipt_seq,
+            activation_id = native_rl.activation_id,
+            handoff_reason = reason or "stopped",
+            steps = native_rl.step or 0,
+            actions_dispatched = native_rl.actions_dispatched or 0,
+            hits_taken = native_rl.hits_taken or 0,
+            damage_taken = r3(native_rl.damage_taken or 0),
+            charlie_hits = native_rl.charlie_hits,
+            charlie_telemetry_available = native_rl.charlie_telemetry_available == true,
+            targets_total = t_total,
+            targets_alive = t_alive,
+            targets_defeated = t_dead,
+            targets_confirmed_dead = t_dead_ids,
+            duration_s = native_rl.started_at and r3(now() - native_rl.started_at) or 0,
+            rtt_last_ms = native_rl.rtt_last_ms,
+            rtt_max_ms = native_rl.rtt_max_ms,
+            last_error = native_rl.last_error,
+            last_rl_policy = native_rl.last_rl_policy,
+        }
+    end
+
+    local function stop_native_rl(reason)
+        local was_active = native_rl.active == true
+        local had_motion = (tonumber(native_rl.last_move) or 0) ~= 0
+        native_rl.active = false
+        native_rl.gen = (native_rl.gen or 0) + 1
+        native_rl.in_flight_seq = nil
+        native_rl.inflight_count = 0
+        native_rl.last_move = 0
+        if native_rl.task then
+            pcall(native_rl.task.Cancel, native_rl.task)
+            native_rl.task = nil
+        end
+        if had_motion and lifecycle() == "in_game" and G.SendRPCToServer and G.RPC then
+            pcall(G.SendRPCToServer, G.RPC.StopWalking)
+        end
+        if was_active then
+            native_rl.last_receipt = build_receipt(reason)
+        end
+    end
+
+    function native_rl.stop(reason)
+        stop_native_rl(reason or "stopped")
+    end
+
+    function native_rl.revoke(reason)
+        local msg = reason or "Manual gameplay input took control"
+        if native_rl.activation_id then
+            native_rl.revoked_activation_id = native_rl.activation_id
+            native_rl.revoked_reason = msg
+        end
+        stop_native_rl("revoked")
+    end
+
+    function native_rl.snapshot()
+        local t_total, t_alive, t_dead, t_dead_ids = update_target_status()
+        return {
+            active = native_rl.active == true,
+            url = native_rl.url,
+            hz = native_rl.hz,
+            task_mode = native_rl.task_mode,
+            activation_id = native_rl.activation_id,
+            revoked_activation_id = native_rl.revoked_activation_id,
+            revoked_reason = native_rl.revoked_reason,
+            step = native_rl.step or 0,
+            req_seq = native_rl.req_seq or 0,
+            actions_dispatched = native_rl.actions_dispatched or 0,
+            hits_taken = native_rl.hits_taken or 0,
+            damage_taken = r3(native_rl.damage_taken or 0),
+            charlie_hits = native_rl.charlie_hits,
+            charlie_telemetry_available = native_rl.charlie_telemetry_available == true,
+            targets_total = t_total,
+            targets_alive = t_alive,
+            targets_defeated = t_dead,
+            targets_confirmed_dead = t_dead_ids,
+            rtt_last_ms = native_rl.rtt_last_ms,
+            rtt_max_ms = native_rl.rtt_max_ms,
+            last_error = native_rl.last_error,
+            last_rl_policy = native_rl.last_rl_policy,
+            last_receipt = native_rl.last_receipt,
+        }
+    end
+
+    local function tick()
+        if not native_rl.active then return end
+        local lc = lifecycle()
+        if lc ~= "in_game" then
+            stop_native_rl(lc == "ghost" and "player_dead" or ("lifecycle_" .. tostring(lc)))
+            return
+        end
+        if not is_lag_comp_confirmed_off(G.ThePlayer) then
+            native_rl.last_error = "Lag Compensation not confirmed OFF; disarming native_rl"
+            stop_native_rl("lag_compensation_not_confirmed_off")
+            return
+        end
+        if not verify_bound_context(G.ThePlayer) then
+            native_rl.last_error = "Bound player/world/shard changed or unverified; disarming native_rl"
+            stop_native_rl("world_or_shard_changed")
+            return
+        end
+        if native_rl.timeout_seconds and native_rl.started_at
+            and (now() - native_rl.started_at) >= native_rl.timeout_seconds then
+            stop_native_rl("timeout")
+            return
+        end
+
+        local t = now()
+        -- Strictly at most ONE in-flight decision request per activation to preserve GRU order.
+        -- On timeout, fail closed by disarming the activation so an abandoned in-flight request
+        -- can never advance server GRU state behind a skipped client decision.
+        if native_rl.in_flight_seq ~= nil then
+            if native_rl.last_send_at and (t - native_rl.last_send_at) < 1.5 then
+                return
+            end
+            native_rl.last_error = "policy HTTP request timed out; disarming activation"
+            stop_native_rl("http_timeout")
+            return
+        end
+        if (native_rl.fail_streak or 0) >= 2 or (native_rl.last_ok_at and native_rl.last_ok_at > 0 and (t - native_rl.last_ok_at) >= 0.75) then
+            if native_rl.last_move ~= 0 and G.SendRPCToServer and G.RPC then
+                pcall(G.SendRPCToServer, G.RPC.StopWalking)
+                native_rl.last_move = 0
+            end
+        end
+
+        local req_seq = native_rl.req_seq or 0
+        local snap = build_client_snapshot(req_seq)
+        if not snap then return end
+        local ok_enc, payload = pcall(json.encode_compliant, snap)
+        if not ok_enc or not payload then
+            native_rl.last_error = "snapshot encode failed: " .. tostring(payload)
+            return
+        end
+        if type(http_post_act) ~= "function" then
+            native_rl.last_error = "http_post_act unavailable"
+            stop_native_rl("http_unavailable")
+            return
+        end
+
+        native_rl.req_seq = req_seq + 1
+        native_rl.in_flight_seq = req_seq
+        native_rl.inflight_count = 1
+        native_rl.last_send_at = t
+        local gen = native_rl.gen
+        local sent_at = G.walltime and G.walltime() or t
+
+        http_post_act(native_rl.url, payload, function(body, success, code)
+            if gen ~= native_rl.gen or native_rl.in_flight_seq ~= req_seq then return end
+            native_rl.in_flight_seq = nil
+            native_rl.inflight_count = 0
+            if not native_rl.active then return end
+            -- Re-verify Lag Compensation OFF AND bound player/world/shard immediately before dispatching ANY reply.
+            if lifecycle() ~= "in_game" or not is_lag_comp_confirmed_off(G.ThePlayer) then
+                native_rl.last_error = "Lag Compensation not confirmed OFF on reply; skipping dispatch"
+                stop_native_rl("lag_compensation_not_confirmed_off")
+                return
+            end
+            if not verify_bound_context(G.ThePlayer) then
+                native_rl.last_error = "Bound player/world/shard changed on reply; skipping dispatch"
+                stop_native_rl("world_or_shard_changed")
+                return
+            end
+            if not success or code ~= 200 or type(body) ~= "string" then
+                native_rl.fail_streak = (native_rl.fail_streak or 0) + 1
+                native_rl.last_error = "policy HTTP " .. tostring(code)
+                return
+            end
+            local ok_dec, resp = pcall(json.decode, body)
+            if not ok_dec or type(resp) ~= "table" or resp.ok ~= true then
+                native_rl.fail_streak = (native_rl.fail_streak or 0) + 1
+                native_rl.last_error = (type(resp) == "table" and resp.error) or "invalid policy response"
+                return
+            end
+            native_rl.last_applied = req_seq + 1
+            native_rl.fail_streak = 0
+            native_rl.last_ok_at = now()
+            native_rl.last_error = nil
+            native_rl.step = (native_rl.step or 0) + 1
+
+            local rtt_ms = G.walltime and ((G.walltime() - sent_at) * 1000.0) or 0.0
+            native_rl.rtt_last_ms = r3(rtt_ms)
+            native_rl.rtt_max_ms = math.max(native_rl.rtt_max_ms or 0, native_rl.rtt_last_ms)
+
+            native_rl.last_rl_policy = resp.rl_policy
+            if type(resp.telemetry) == "table" then
+                native_rl.last_telemetry = {
+                    action = resp.telemetry.action or resp.action,
+                    policy = resp.telemetry.policy,
+                    rays = resp.telemetry.rays,
+                    vision = resp.telemetry.vision,
+                    task = resp.telemetry.task,
+                    masks = resp.telemetry.masks,
+                    recipes = resp.telemetry.recipes,
+                    entities_obs = resp.telemetry.entities_obs,
+                    rl_policy = resp.rl_policy,
+                    step = resp.step,
+                    tick = resp.tick,
+                }
+            end
+            local ok_disp, err_disp = pcall(dispatch_action, resp)
+            if not ok_disp then
+                native_rl.last_error = "dispatch failed: " .. tostring(err_disp)
+                report_error("native_rl dispatch failed: " .. tostring(err_disp))
+            end
+        end)
+    end
+
+    function native_rl.sync(cfg)
+        if type(cfg) ~= "table" then return end
+        local want_active = cfg.active == true
+        local act_id = type(cfg.activation_id) == "string" and cfg.activation_id or nil
+        if not want_active then
+            if native_rl.active then stop_native_rl("disarmed_by_bridge") end
+            return
+        end
+        if act_id and native_rl.revoked_activation_id == act_id then
+            return
+        end
+        if native_rl.active and act_id and native_rl.activation_id == act_id then
+            -- Live parameter update (e.g., waypoint or task_mode) without resetting session.
+            if cfg.task_mode ~= nil then native_rl.task_mode = tonumber(cfg.task_mode) or 3 end
+            if cfg.waypoint ~= nil then native_rl.waypoint = cfg.waypoint end
+            if type(cfg.target_ids) == "table" then native_rl.target_ids = cfg.target_ids end
+            return
+        end
+        if lifecycle() ~= "in_game" then
+            native_rl.last_error = "native_rl requires in_game lifecycle"
+            return
+        end
+        if not is_lag_comp_confirmed_off(G.ThePlayer) then
+            native_rl.last_error = "native_rl requires confirmed Lag Compensation OFF"
+            return
+        end
+        local bound_player = G.ThePlayer
+        local bound_world = read_world_id()
+        local bound_shard = read_shard()
+        if not (bound_player and bound_player:IsValid() and bound_world ~= nil and bound_shard ~= nil) then
+            native_rl.last_error = "native_rl requires verified player, world, and shard identity"
+            return
+        end
+        local url = (type(cfg.url) == "string" and http_url_valid and http_url_valid(cfg.url))
+            and cfg.url or (http_default_url and http_default_url(8771))
+        if not url then
+            native_rl.last_error = "invalid native_rl loopback URL"
+            return
+        end
+
+        -- Disarm any competing legacy RL host cleanly before taking control.
+        if combat_rl and combat_rl.active and combat_rl.stop then pcall(combat_rl.stop, "handoff_to_native_rl") end
+        if rl_policy and rl_policy.active and rl_policy.stop then pcall(rl_policy.stop, "handoff_to_native_rl") end
+        if stop_player then pcall(stop_player) end
+
+        stop_native_rl("rearmed")
+        native_rl.active = true
+        native_rl.url = url
+        native_rl.hz = clamp(tonumber(cfg.hz) or 10, 5, 20)
+        native_rl.task_mode = tonumber(cfg.task_mode) or 3
+        native_rl.waypoint = (type(cfg.waypoint) == "table" and #cfg.waypoint == 2) and cfg.waypoint or nil
+        native_rl.target_ids = type(cfg.target_ids) == "table" and cfg.target_ids or {}
+        native_rl.seen_dead_targets = {}
+        native_rl.timeout_seconds = tonumber(cfg.timeout_seconds) or 180
+        native_rl.activation_id = act_id or ("nrl-" .. tostring(now()))
+        native_rl.revoked_activation_id = nil
+        native_rl.revoked_reason = nil
+        native_rl.started_at = now()
+        native_rl.last_ok_at = now()
+        native_rl.fail_streak = 0
+        native_rl.step = 0
+        native_rl.req_seq = 0
+        native_rl.in_flight_seq = nil
+        native_rl.inflight_count = 0
+        native_rl.actions_dispatched = 0
+        native_rl.hits_taken = 0
+        native_rl.damage_taken = 0
+        native_rl.charlie_hits = nil
+        native_rl.charlie_telemetry_available = false
+        native_rl.last_hp = nil
+        native_rl.darkness_ticks = 0
+        native_rl.prev_pos = nil
+        native_rl.prev_pos_t = nil
+        native_rl.vel_cache = {}
+        native_rl.last_telemetry = nil
+        native_rl.last_rl_policy = nil
+        native_rl.last_error = nil
+        native_rl.rtt_last_ms = nil
+        native_rl.rtt_max_ms = nil
+        native_rl.bound_player = bound_player
+        native_rl.bound_world = bound_world
+        native_rl.bound_shard = bound_shard
+
+        if G.TheGlobalInstance and G.TheGlobalInstance.DoStaticPeriodicTask then
+            native_rl.task = G.TheGlobalInstance:DoStaticPeriodicTask(1.0 / native_rl.hz, function()
+                local ok_t, err_t = pcall(tick)
+                if not ok_t then
+                    native_rl.last_error = tostring(err_t)
+                    report_error("native_rl tick failed: " .. tostring(err_t))
+                end
+            end)
+        end
+    end
+
+    native_rl.build_client_snapshot = build_client_snapshot
+    native_rl.dispatch_action = dispatch_action
+    native_rl.tick = tick
+    native_rl.is_lag_comp_confirmed_off = is_lag_comp_confirmed_off
+    native_rl.is_client_visible_entity = is_client_visible_entity
+    native_rl.verify_bound_context = verify_bound_context
+end
+
+DST_MCP_NativeRlHost = M
+return M

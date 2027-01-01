@@ -75,6 +75,20 @@ export class GameBridge {
     this.processedCombatRlReceiptSeq = 0;
     this.lastRlPolicyReceipt = null;
     this.processedRlPolicyReceiptSeq = 0;
+    this.nativeRlMode = {
+      active: false,
+      url: 'http://127.0.0.1:8771/act',
+      port: 8771,
+      hz: 10,
+      task_mode: 3,
+      waypoint: null,
+      target_ids: [],
+      timeout_seconds: 180,
+      session: null,
+      activation_id: null,
+    };
+    this.lastNativeRlReceipt = null;
+    this.processedNativeRlReceiptSeq = 0;
     this.poiWatch = { added: new Set(), removed: new Set(), replaced: null };
     this.interests = createInterests();
     this.runContext = {
@@ -566,8 +580,9 @@ export class GameBridge {
       if (schema === 'expedition') {
         if (!this.startExpedition) throw Error('Expedition storage unavailable.');
         if (source === 'human' && (this.play.active || this.tasks.active || this.active || this.rlPolicy.active
-          || this.combatMode.active || this.combatMode.ambush_armed || this.observation.combat_rl?.active
-          || this.observation.rl_policy?.active || this.observation.combat_rl?.ambush_armed)) throw Error('Stop automation before recording human play.');
+          || this.combatMode.active || this.combatMode.ambush_armed || this.nativeRlMode.active
+          || this.observation.combat_rl?.active || this.observation.rl_policy?.active
+          || this.observation.combat_rl?.ambush_armed || this.observation.native_rl?.active)) throw Error('Stop automation before recording human play.');
         this.expedition = this.startExpedition(config, this.runtimeBuild, this.clock());
       }
       this.demoRecord = config;
@@ -907,6 +922,131 @@ export class GameBridge {
     return this.combatModePayload();
   }
 
+  disarmNativeRlMode(reason = null) {
+    if (!this.nativeRlMode.active && this.nativeRlMode.session === null && this.nativeRlMode.activation_id === null) return;
+    this.nativeRlMode = {
+      ...this.nativeRlMode,
+      active: false,
+      session: null,
+      activation_id: null,
+    };
+    this.trace({ event: 'native_rl_mode_disarmed', reason, native_rl_mode: this.nativeRlMode });
+  }
+
+  nativeRlModePayload() {
+    const active = this.nativeRlMode.active && this.nativeRlMode.session === this.session;
+    return {
+      ...this.nativeRlMode,
+      active,
+      session: active ? this.nativeRlMode.session : null,
+      activation_id: active ? this.nativeRlMode.activation_id : null,
+    };
+  }
+
+  setNativeRlMode({
+    active,
+    port = 8771,
+    url: rawUrl,
+    hz = 10,
+    task_mode = 3,
+    waypoint = null,
+    target_ids = [],
+    timeout_seconds = 180,
+    expected_session,
+    expected_activation_id,
+  } = {}) {
+    const cleanPort = Math.min(65535, Math.max(1024, Math.round(port)));
+    const url = rawUrl ?? `http://127.0.0.1:${cleanPort}/act`;
+    if (typeof url !== 'string' || !/^http:\/\/127\.0\.0\.1:\d+\/act$/.test(url)) {
+      throw new Error('dst_native_rl_mode requires a loopback URL http://127.0.0.1:<port>/act.');
+    }
+    const cleanHz = Math.min(20, Math.max(5, Math.round(hz)));
+    const modeMap = {
+      fight_clear: 0,
+      defend_only: 1,
+      evade_escape: 2,
+      forage_survive: 3,
+      target_mobs: 4,
+    };
+    const cleanMode = typeof task_mode === 'string'
+      ? modeMap[task_mode]
+      : (Number.isInteger(task_mode) && task_mode >= 0 && task_mode <= 4 ? task_mode : undefined);
+    if (cleanMode === undefined) {
+      throw new Error('dst_native_rl_mode task_mode must be 0..4 or one of fight_clear, defend_only, evade_escape, forage_survive, target_mobs.');
+    }
+    let cleanWaypoint = null;
+    if (Array.isArray(waypoint) && waypoint.length === 2 && Number.isFinite(waypoint[0]) && Number.isFinite(waypoint[1])) {
+      cleanWaypoint = [waypoint[0], waypoint[1]];
+    } else if (waypoint && typeof waypoint === 'object' && Number.isFinite(waypoint.x) && Number.isFinite(waypoint.z)) {
+      cleanWaypoint = [waypoint.x, waypoint.z];
+    } else if (waypoint !== null && waypoint !== undefined) {
+      throw new Error('dst_native_rl_mode waypoint must be [x, z], { x, z }, or null.');
+    }
+    const cleanTargets = Array.isArray(target_ids) ? [...new Set(target_ids.map(String))].slice(0, 16) : [];
+    const cleanTimeout = Math.min(600, Math.max(5, Math.round(timeout_seconds)));
+
+    if (active) {
+      const state = this.snapshot();
+      if (expected_session && expected_session !== this.session) {
+        throw new Error('The client session changed before arming native_rl.');
+      }
+      if (!state.connected || !this.session || state.lifecycle !== 'in_game'
+        || this.observation.observation_failed || this.observation.player?.health?.current === 0) {
+        throw new Error('Arming native_rl requires a connected, living in-game session.');
+      }
+      if (this.observation.player?.movement_prediction !== false) {
+        throw new Error('Arming native_rl requires confirmed Lag Compensation (movement_prediction === false) OFF.');
+      }
+      if (this.rlPolicy.active) {
+        throw new Error('Specialist AG rl_policy is active; disarm it before arming native_rl.');
+      }
+      if (this.combatMode.active) {
+        throw new Error('General combat_rl is active; disarm it before arming native_rl.');
+      }
+      if (this.pendingStop || this.foreignOwner() || this.localEncounter()) {
+        throw new Error('Another stop or local encounter owns the client; wait for clearance before arming native_rl.');
+      }
+      this.nativeRlMode = {
+        active: true,
+        url,
+        port: cleanPort,
+        hz: cleanHz,
+        task_mode: cleanMode,
+        waypoint: cleanWaypoint,
+        target_ids: cleanTargets,
+        timeout_seconds: cleanTimeout,
+        session: this.session,
+        activation_id: randomUUID(),
+      };
+    } else {
+      if (expected_session && this.session && expected_session !== this.session) {
+        throw new Error('The client session changed before disarming native_rl.');
+      }
+      if (expected_activation_id) {
+        const bridgeAct = this.nativeRlMode.active ? this.nativeRlMode.activation_id : null;
+        const obsAct = this.observation?.native_rl?.active ? this.observation.native_rl.activation_id : null;
+        if ((bridgeAct && bridgeAct !== expected_activation_id) || (obsAct && obsAct !== expected_activation_id)) {
+          throw new Error('A different native_rl activation owns the client; refusing unscoped disarm.');
+        }
+      }
+      this.nativeRlMode = {
+        ...this.nativeRlMode,
+        active: false,
+        url,
+        port: cleanPort,
+        hz: cleanHz,
+        task_mode: cleanMode,
+        waypoint: cleanWaypoint,
+        target_ids: cleanTargets,
+        timeout_seconds: cleanTimeout,
+        session: null,
+        activation_id: null,
+      };
+    }
+    this.trace({ event: 'native_rl_mode', native_rl_mode: this.nativeRlMode });
+    return this.nativeRlModePayload();
+  }
+
   viewerTravelAllowed() {
     const task = this.tasks.active;
     const plan = task?.plan;
@@ -965,9 +1105,12 @@ export class GameBridge {
         : { active: false, backend: this.rlPolicy.backend, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       combat_mode: this.combatModePayload(),
       combat_rl: this.observation.combat_rl ?? null,
+      native_rl_mode: this.nativeRlModePayload(),
+      native_rl: this.observation.native_rl ?? null,
       map_unet: this.observation.map_unet ?? null,
       last_combat_rl_receipt: this.lastCombatRlReceipt,
       last_rl_policy_receipt: this.lastRlPolicyReceipt,
+      last_native_rl_receipt: this.lastNativeRlReceipt,
       local_control: this.observation.local_control ?? null,
       autonomy: { ...this.control(), state: this.foreignOwner() ? 'orphaned' : this.detached() ? 'detached'
         : this.observation.local_control?.paused ? 'paused' : (this.localEncounter() || this.combatRlEncounter()) ? 'defending' : this.ownerId() ? 'active' : 'idle' },
@@ -1103,6 +1246,7 @@ export class GameBridge {
       this.tasks.cancel();
       this.disarmRlPolicy('stop_requested');
       this.disarmCombatMode('stop_requested', { clearAmbush: true });
+      this.disarmNativeRlMode('stop_requested');
       this.pendingStop = null;
       this.disengage = null;
       if (this.active) this.finish(this.active, 'cancelled', undefined, 'Cancelled by stop request.');
@@ -1327,8 +1471,10 @@ export class GameBridge {
       this.guardOwner = null;
       this.disarmRlPolicy('session_changed');
       this.disarmCombatMode('session_changed', { clearAmbush: true });
+      this.disarmNativeRlMode('session_changed');
       this.processedCombatRlReceiptSeq = 0;
       this.processedRlPolicyReceiptSeq = 0;
+      this.processedNativeRlReceiptSeq = 0;
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
       for (const query of this.mapPredictQueries.values()) query.reject(new Error('The game session changed during MapUNet inference.'));
@@ -1380,6 +1526,7 @@ export class GameBridge {
       this.guardOwner = null;
       this.disarmRlPolicy('lifecycle_or_observation_changed');
       this.disarmCombatMode('lifecycle_or_observation_changed', { clearAmbush: true });
+      this.disarmNativeRlMode('lifecycle_or_observation_changed');
       if (this.lifecycle !== 'in_game' || observation.observation_failed) {
         for (const query of this.mapPredictQueries.values()) query.reject(new Error('Client left in-game state during MapUNet inference.'));
         this.mapPredictQueries.clear();
@@ -1398,6 +1545,28 @@ export class GameBridge {
         observation.combat_rl?.revoked_reason
           ?? observation.combat_rl?.last_receipt?.handoff_reason
           ?? 'combat_rl_completed_or_revoked',
+      );
+    }
+    const nativeRlReceipt = observation.native_rl?.last_receipt;
+    if (nativeRlReceipt && Number(nativeRlReceipt.seq) > this.processedNativeRlReceiptSeq) {
+      this.processedNativeRlReceiptSeq = Number(nativeRlReceipt.seq);
+      this.lastNativeRlReceipt = nativeRlReceipt;
+      this.trace({ event: 'native_rl_handoff', receipt: nativeRlReceipt });
+    }
+    if (this.nativeRlMode.active && (this.nativeRlMode.session !== this.session
+      || observation.player?.movement_prediction !== false
+      || (this.nativeRlMode.activation_id && (
+        observation.native_rl?.revoked_activation_id === this.nativeRlMode.activation_id
+        || observation.native_rl?.last_receipt?.activation_id === this.nativeRlMode.activation_id
+      )))) {
+      const lagCompReason = observation.player?.movement_prediction !== false
+        ? 'lag_compensation_not_confirmed_off'
+        : null;
+      this.disarmNativeRlMode(
+        lagCompReason
+          ?? observation.native_rl?.revoked_reason
+          ?? observation.native_rl?.last_receipt?.handoff_reason
+          ?? 'native_rl_completed_or_revoked',
       );
     }
     if (page && this.recipeQueries.has(page.id)) {
@@ -1518,6 +1687,7 @@ export class GameBridge {
         ? this.rlPolicy
         : { active: false, backend: this.rlPolicy.backend, url: this.rlPolicy.url, hz: this.rlPolicy.hz, session: null, activation_id: null },
       combat_mode: this.combatModePayload(),
+      native_rl_mode: this.nativeRlModePayload(),
       ...(mapCapture?.session === this.session && mapCapture.expires > this.clock() && this.mapCaptureReady()
         ? { map_capture_id: mapCapture.id } : {}),
       recipe_watch: [...new Set(tracked)], recipe_query: query?.request,

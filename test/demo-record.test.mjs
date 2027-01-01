@@ -1754,7 +1754,7 @@ end
 do_exchange({rl_policy = {active = false, backend = "lua", hz = 15}})
 local ob1 = do_exchange({rl_policy = {active = true, backend = "lua", hz = 15, activation_id = "ag-lua-1"}})
 assert(not ob1.observation.observation_failed, "observe() failed: " .. tostring(ob1.observation.last_error))
-assert(ob1.observation.adapter.version == "0.29.0", "Expected adapter 0.29.0")
+assert(ob1.observation.adapter.version == "0.30.0", "Expected adapter 0.30.0")
 assert(ob1.observation.rl_policy.lua.engine_fingerprint == "0xc3d98e4764b013f8", "Expected AG rev 14 fingerprint")
 assert(ob1.observation.rl_policy.lua.actor_params == 387939, "Expected Dense HardGRU-256 387939 params")
 assert(ob1.observation.rl_policy.lua.weights_sha256 == "825e6be2f665e06b0ff24ef50fa12c2265ff0427cc5735e3915da88132cf646a", "Expected AG rev 14 QAT weights_sha256")

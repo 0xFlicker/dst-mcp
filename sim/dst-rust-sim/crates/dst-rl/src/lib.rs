@@ -6,6 +6,7 @@
 
 pub mod c_abi;
 pub mod client_lua;
+pub mod client_snapshot;
 pub mod error;
 pub mod latency;
 pub mod map_oracle;
@@ -18,11 +19,19 @@ pub mod sim_bridge;
 pub mod zero_cheat;
 
 pub use c_abi::{
-    dst_pool_create, dst_pool_create_real_lua, dst_pool_create_with_config, dst_pool_destroy,
-    dst_pool_id_ptr, dst_pool_mask_ptr, dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_outcomes_ptr,
-    dst_pool_priv_ptr, dst_pool_priv_spec, dst_pool_reset, dst_pool_step,
-    dst_pool_step_charlie_hits_ptr, dst_pool_step_damage_ptr, dst_pool_step_masked,
-    dst_pool_step_with_next_seeds, DstPoolHandle, DstPoolObsSpec, DstPoolPrivSpec, PoolOptions,
+    dst_encode_client_snapshot_json, dst_pool_create, dst_pool_create_real_lua,
+    dst_pool_create_with_config, dst_pool_destroy, dst_pool_id_ptr, dst_pool_mask_ptr,
+    dst_pool_obs_ptr, dst_pool_obs_spec, dst_pool_outcomes_ptr, dst_pool_priv_ptr,
+    dst_pool_priv_spec, dst_pool_reset, dst_pool_step, dst_pool_step_charlie_hits_ptr,
+    dst_pool_step_damage_ptr, dst_pool_step_masked, dst_pool_step_with_next_seeds, DstPoolHandle,
+    DstPoolObsSpec, DstPoolPrivSpec, PoolOptions,
+};
+pub use client_snapshot::{
+    build_zero_cheat_view_from_snapshot, encode_client_snapshot_json, ClientSnapshotDispatchMeta,
+    ClientSnapshotEntity, ClientSnapshotInput, ClientSnapshotInvItem, ClientSnapshotPlayer,
+    ClientSnapshotRecipe, ClientSnapshotTask, ClientSnapshotWorld, DispatchEntityEntry,
+    DispatchInvEntry, DispatchRecipeEntry, MAX_CLIENT_SNAPSHOT_ENTITIES,
+    MAX_CLIENT_SNAPSHOT_JSON_BYTES, MAX_CLIENT_SNAPSHOT_RECIPES,
 };
 pub use client_lua::{create_isolated_client_lua, json_to_lua};
 pub use error::RlError;

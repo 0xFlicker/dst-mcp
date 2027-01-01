@@ -96,7 +96,7 @@ test('modinfo.lua validates in both DST modindex sandbox (EN & ZH) and empty env
       local empty = {}
       assert(load(MODINFO_SRC, "@modinfo-empty", "t", empty))()
       assert(empty.name == "Constant Mind — Neural Map & Combat")
-      assert(empty.version == "0.29.0")
+      assert(empty.version == "0.30.0")
       assert(empty.api_version == 10)
       assert(empty.dst_compatible == true)
       assert(empty.dont_starve_compatible == false)

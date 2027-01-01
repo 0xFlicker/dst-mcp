@@ -50,6 +50,7 @@ function runHarness(t, additionalHarness) {
       ['DST_RUINS_ACTIONS_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
       ['DST_AG_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
       ['DST_COMBAT_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
+      ['DST_NATIVE_RL_HOST_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/native_rl_host.lua'), 'utf8')],
       ['DST_COOKING_SOURCE', readFileSync(join(project, 'mod/scripts/dst_mcp/cooking.lua'), 'utf8')],
     ]) {
       lua.lua_pushstring(state, to_luastring(source));

@@ -77,6 +77,7 @@ env.modimport = function(path)
         ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE,
         ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE,
         ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE,
+        ["scripts/dst_mcp/native_rl_host.lua"] = DST_NATIVE_RL_HOST_SOURCE,
         ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
     }
     return assert(load(assert(modules[path], path), "@mod/"..path, "t", env))()

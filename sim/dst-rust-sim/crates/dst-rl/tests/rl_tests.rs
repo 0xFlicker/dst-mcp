@@ -2772,7 +2772,13 @@ fn record_policy_protocol_and_replay_alignment() {
     let frame = reader.frame_at(2).unwrap();
     let snap = frame.rl_step.as_ref().unwrap();
     assert!(frame.entities.iter().any(|e| e.slot == Some(0)));
-    let text = std::fs::read_to_string(replay.with_extension("rl.jsonl")).unwrap();
+    let zst_path = replay.with_extension("rl.jsonl.zst");
+    let text = if zst_path.exists() {
+        let compressed = std::fs::read(&zst_path).unwrap();
+        String::from_utf8(zstd::decode_all(compressed.as_slice()).unwrap()).unwrap()
+    } else {
+        std::fs::read_to_string(replay.with_extension("rl.jsonl")).unwrap()
+    };
     let row = parse(text.lines().nth(2).unwrap());
     assert_eq!(row["tick"], 2);
     assert_eq!(row["policy"]["value"], 0.25);

@@ -22,7 +22,7 @@ local task = nil
 local work_watchdog = nil
 local emergency_light = nil
 local last_ack = nil
-local adapter_version = "0.29.0"
+local adapter_version = "0.30.0"
 local poi_watch = {list = {}, set = {}}
 local armor = {}
 local beard = {}
@@ -80,6 +80,20 @@ local combat_rl = {
     displaced_backpack_id = nil, ground_lantern_id = nil, dropped_lantern_id = nil, ground_torch_ids = {},
     last_receipt = nil, receipt_seq = 0, clear_since = nil,
 }
+local native_rl = {
+    active = false, hz = 10, task_mode = 3,
+    -- [[MCP_BRIDGE_BEGIN]]
+    url = "http://127.0.0.1:8771/act",
+    -- [[MCP_BRIDGE_END]]
+    waypoint = nil, target_ids = {}, timeout_seconds = 180,
+    inflight_count = 0, req_id = 0, last_applied = 0, gen = 0,
+    activation_id = nil, revoked_activation_id = nil, revoked_reason = nil,
+    started_at = 0, last_ok_at = 0, fail_streak = 0, step = 0, last_move = 0,
+    actions_dispatched = 0, hits_taken = 0, damage_taken = 0, charlie_hits = 0,
+    last_hp = nil, darkness_ticks = 0, vel_cache = {},
+    rtt_last_ms = nil, rtt_max_ms = nil, last_error = nil,
+    last_telemetry = nil, last_rl_policy = nil, last_receipt = nil, receipt_seq = 0,
+}
 local cave_light = {}
 local field_station = nil
 local cooking
@@ -124,6 +138,7 @@ do
         viewer.close("disconnected")
         if rl_policy.stop then pcall(rl_policy.stop, "disconnected") end
         if combat_rl.stop then pcall(combat_rl.stop, "disconnected") end
+        if native_rl.stop then pcall(native_rl.stop, "disconnected") end
         if combat_rl.unload_lua_engine then pcall(combat_rl.unload_lua_engine) end
         if map_unet.disconnect then pcall(map_unet.disconnect) end
         if cm.on_disconnect then pcall(cm.on_disconnect) end
@@ -1115,7 +1130,7 @@ local function observe()
         inventory = inventory(),
         targets = {},
         structures = {}, watched_pois = {}, poi_watch = {}, threats = {}, mobs = {}, lights = {}, obstacles = {}, exploration_points = {}, map_samples = {}, fog_frontiers = {}, map_corridors = {},
-        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "ag_lua", "combat_rl", "combat_v2", "combat_lua", "map_lua", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute", "loot_container"}},
+        adapter = {version = adapter_version, capabilities = {"held_work", "stationary_light", "toss_torch", "isolated_ignition", "observed_map", "skills", "unequip", "portable_station", "viewer_map", "viewer_camera", "demo_record", "rl_policy", "ag_lua", "combat_rl", "combat_v2", "combat_lua", "native_rl", "map_lua", "poi_watch", "drop_light", "drop_item", "cook_meatballs", "cook_meat", "cook_green_cap", "cook_blue_cap", "refuel_lantern", "feed_beefalo", "play_pan_flute", "loot_container"}},
         active_command = active and {id = active.id, verb = active.verb} or nil,
         local_control = combat and combat:snapshot() or nil,
         rl_policy = rl_policy.snapshot and rl_policy.snapshot() or {
@@ -1130,6 +1145,14 @@ local function observe()
             active = combat_rl.active == true,
             backend = combat_rl.backend,
             ambush_armed = combat_rl.ambush_armed == true,
+        },
+        native_rl = native_rl.snapshot and native_rl.snapshot() or {
+            active = native_rl.active == true,
+            hz = native_rl.hz,
+            task_mode = native_rl.task_mode,
+            activation_id = native_rl.activation_id,
+            revoked_activation_id = native_rl.revoked_activation_id,
+            revoked_reason = native_rl.revoked_reason,
         },
         map_unet = map_unet.status and map_unet.status() or {ready = false},
         map_predict_result = map_unet.completed_result,
@@ -3202,10 +3225,10 @@ local combat_api = {
 combat = control_mod.new(combat_api)
 combat_update = function()
     local ok, reason = pcall(function()
-        if control_mod.update_non_combat(combat, combat_api, {skip_debris = combat_rl.active or rl_policy.active}) then
+        if control_mod.update_non_combat(combat, combat_api, {skip_debris = combat_rl.active or rl_policy.active or native_rl.active}) then
             return
         end
-        if combat_rl.active then return end
+        if combat_rl.active or native_rl.active then return end
         if combat_rl.ambush_armed then
             if combat_rl.check_ambush then pcall(combat_rl.check_ambush) end
             if combat_rl.active then return end
@@ -3280,9 +3303,10 @@ local function install_manual_takeover()
             travel_camera.manual_walk, travel_camera.manual_until, travel_camera.run = active and active.id, now()+5, nil
         end
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
-        if down and not inspecting_map() and not ((control == G.CONTROL_PRIMARY or control == G.CONTROL_SECONDARY) and over_mod_ui()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
+        if down and not inspecting_map() and not ((control == G.CONTROL_PRIMARY or control == G.CONTROL_SECONDARY) and over_mod_ui()) and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed or native_rl.active) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then
+                    if native_rl.active and native_rl.revoke then pcall(native_rl.revoke, "Manual gameplay input took control") end
                     if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual gameplay input took control") end
                     if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual gameplay input took control") end
                     if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
@@ -3295,7 +3319,8 @@ local function install_manual_takeover()
     end
     input.OnMouseButton = function(this,button,down,...)
         if down and not inspecting_map() and not over_mod_ui() and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
-            and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
+            and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed or native_rl.active) then
+            if native_rl.active and native_rl.revoke then pcall(native_rl.revoke, "Manual mouse input took control") end
             if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual mouse input took control") end
             if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual mouse input took control") end
             if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
@@ -3304,9 +3329,10 @@ local function install_manual_takeover()
         return on_mouse(this,button,down,...)
     end
     input.OnRawKey = function(this,key,down,...)
-        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed) then
+        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or rl_policy.active or combat_rl.active or combat_rl.ambush_armed or native_rl.active) then
             for _,name in ipairs({"KEY_1","KEY_2","KEY_3","KEY_4","KEY_5","KEY_6","KEY_7","KEY_8","KEY_9","KEY_0"}) do
                 if G[name] and key == G[name] then
+                    if native_rl.active and native_rl.revoke then pcall(native_rl.revoke, "Manual inventory input took control") end
                     if (combat_rl.active or combat_rl.ambush_armed) and combat_rl.revoke then pcall(combat_rl.revoke, "Manual inventory input took control") end
                     if rl_policy.active and rl_policy.revoke then pcall(rl_policy.revoke, "Manual inventory input took control") end
                     if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
@@ -3423,7 +3449,7 @@ local ruins_ctx = {
 }
 
 local function update_action()
-    if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or combat_rl.active or not active then return end
+    if combat.encounter or combat.lantern_hit or combat.floor_escape or combat.paused or resume_after_combat or combat_rl.active or native_rl.active or not active then return end
     local route = combat.route
     if route and route.id == active.id and (route.leg or route.maneuver == "blocked") then
         if route.stalled or now() >= active.deadline then
@@ -3878,6 +3904,7 @@ local function execute(command)
         combat:cancel("Stopped by agent", "cancelled", false)
         if rl_policy.stop then pcall(rl_policy.stop, "stopped_by_agent") end
         if combat_rl.stop then pcall(combat_rl.stop, "stopped_by_agent") end
+        if native_rl.stop then pcall(native_rl.stop, "stopped_by_agent") end
         combat_rl.ambush_armed = false
         emergency_light = nil
         finish(command.id, "succeeded", {stopped = true})
@@ -4367,7 +4394,7 @@ do
             if not cfg.active then return end
             modimport("scripts/dst_mcp/recorder.lua")
             DST_MCP_Recorder(demo_rec, combat_rl, session, now, ag_helpers.r2, lifecycle,
-                ag_helpers.install_rpc_hook, ag_helpers.build_arena_frame, report_error, rl_policy, RA.summarize_beard)
+                ag_helpers.install_rpc_hook, ag_helpers.build_arena_frame, report_error, rl_policy, RA.summarize_beard, native_rl)
             DST_MCP_Recorder = nil
         end
         demo_rec.sync(cfg)
@@ -4582,6 +4609,20 @@ do
         http_default_url = rl_http_default_url,
         http_post_act = rl_http_post_act,
     })
+-- [[MCP_BRIDGE_BEGIN]]
+    local ok_nrl, native_rl_mod = pcall(load_mod_module, "scripts/dst_mcp/native_rl_host.lua", "DST_MCP_NativeRlHost",
+        function() return DST_MCP_NativeRlHost end, function(t) return type(t.bind) == "function" end)
+    if ok_nrl and native_rl_mod then
+        native_rl_mod.bind({
+            G = G, session = session, now = now, lifecycle = lifecycle,
+            report_error = report_error, stop_player = stop_player,
+            native_rl = native_rl, combat_rl = combat_rl, rl_policy = rl_policy,
+            http_url_valid = rl_http_url_valid,
+            http_default_url = rl_http_default_url,
+            http_post_act = rl_http_post_act,
+        })
+    end
+-- [[MCP_BRIDGE_END]]
 end
 -- [[MCP_BRIDGE_BEGIN]]
 local function exchange()
@@ -4705,6 +4746,10 @@ local function exchange()
         if response.combat_mode ~= nil then
             local ok_cm, err_cm = pcall(combat_rl.sync, response.combat_mode)
             if not ok_cm then report_error("combat_rl sync failed: " .. tostring(err_cm)) end
+        end
+        if response.native_rl_mode ~= nil and native_rl.sync then
+            local ok_n, err_n = pcall(native_rl.sync, response.native_rl_mode)
+            if not ok_n then report_error("native_rl sync failed: " .. tostring(err_n)) end
         end
         if combat_rl.apply_control then pcall(combat_rl.apply_control, response.control) end
         combat:control(response.control)

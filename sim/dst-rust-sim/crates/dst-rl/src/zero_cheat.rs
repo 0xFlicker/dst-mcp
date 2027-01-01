@@ -1840,7 +1840,7 @@ impl ZeroCheatView {
     }
 }
 
-fn is_valid_world_action(act: &str) -> bool {
+pub(crate) fn is_valid_world_action(act: &str) -> bool {
     !act.is_empty()
         && act
             .bytes()
