@@ -263,6 +263,7 @@ pub fn boot_world_runtime(
     shard: ShardKind,
     clock: Option<&WorldClockSnapshot>,
     ambient_override: Option<[f32; 3]>,
+    enable_dynamic_world: bool,
 ) -> Result<(Guid, ValidatedWorldEnv), SimError> {
     let env = validate_world_env(shard, clock)?;
     let ambient_rgb = ambient_override.unwrap_or(env.default_ambient_rgb);
@@ -270,6 +271,27 @@ pub fn boot_world_runtime(
 
     let is_caves = matches!(shard, ShardKind::Caves);
     let has_ocean = matches!(shard, ShardKind::Surface);
+    let has_ambient_override = ambient_override.is_some();
+
+    let snap_tbl = host.lua().create_table()?;
+    snap_tbl.raw_set("enable_dynamic_world", enable_dynamic_world)?;
+    snap_tbl.raw_set("has_ambient_override", has_ambient_override)?;
+    if let Some(c) = clock {
+        snap_tbl.raw_set("has_snapshot", true)?;
+        snap_tbl.raw_set("segs_day", c.segs_day)?;
+        snap_tbl.raw_set("segs_dusk", c.segs_dusk)?;
+        snap_tbl.raw_set("segs_night", c.segs_night)?;
+        snap_tbl.raw_set("total_time_in_phase", c.total_time_in_phase as f64)?;
+        snap_tbl.raw_set("remaining_time_in_phase", c.remaining_time_in_phase as f64)?;
+        snap_tbl.raw_set("moon_phase_cycle", c.moon_phase_cycle)?;
+        snap_tbl.raw_set("elapsed_days_in_season", c.elapsed_days_in_season)?;
+        snap_tbl.raw_set("remaining_days_in_season", c.remaining_days_in_season)?;
+        snap_tbl.raw_set("nightmare_remaining_time", c.nightmare_remaining_time as f64)?;
+        snap_tbl.raw_set("precip_type", c.precip_type.as_str())?;
+        snap_tbl.raw_set("snow_level", c.snow_level as f64)?;
+    } else {
+        snap_tbl.raw_set("has_snapshot", false)?;
+    }
 
     // Rust-backed canonical entity-ownership validator for `SerializeUserSession` /
     // `DeleteUserSession` (`F-070`): resolves `HostState.registered_clients` by `userid` directly
@@ -360,7 +382,9 @@ pub fn boot_world_runtime(
     //    DST `simutil`, `bufferedaction`, `actions`, `equipslotutil`, `techtree`,
     //    `standardcomponents`, `components/lootdropper`, `update`!
     let boot_lua = r##"
-        local is_caves, has_ocean, init_cycles, init_time, init_phase, init_cavephase, init_season, init_temp, init_nm, init_fullmoon, init_raining, init_snowing, init_wetness, init_moisture, verify_session_owner = ...
+        local is_caves, has_ocean, init_cycles, init_time, init_phase, init_cavephase, init_season, init_temp, init_nm, init_fullmoon, init_raining, init_snowing, init_wetness, init_moisture, verify_session_owner, snap_clock = ...
+        local enable_dynamic_world = snap_clock.enable_dynamic_world == true
+        local has_ambient_override = snap_clock.has_ambient_override == true
 
         -- Declare additional globals required by DST gameplay scripts under `strict.lua`
         -- (mirroring real `scripts/main.lua` startup declarations).
@@ -720,6 +744,40 @@ pub fn boot_world_runtime(
         -- Authoritative entity lifecycle & prefab registry (matching mainfunctions.lua).
         Prefabs = Prefabs or {}
         PREFABDEFINITIONS = PREFABDEFINITIONS or {}
+        function SpawnSaveRecord(saved, newents)
+            if type(saved) ~= "table" or type(saved.prefab) ~= "string" then
+                return nil
+            end
+            local inst = SpawnPrefab(saved.prefab, saved.skinname, saved.skin_id)
+            if inst ~= nil then
+                if saved.alt_skin_ids ~= nil then
+                    inst.alt_skin_ids = saved.alt_skin_ids
+                end
+                if inst.Transform ~= nil then
+                    inst.Transform:SetPosition(saved.x or 0, saved.y or 0, saved.z or 0)
+                end
+                if not inst:IsValid() then
+                    return nil
+                end
+                if newents ~= nil then
+                    if saved.id ~= nil then
+                        newents[saved.id] = { entity = inst, data = saved.data }
+                    else
+                        newents[inst] = { entity = inst, data = saved.data }
+                    end
+                end
+                if saved.scenario ~= nil or (saved.data ~= nil and saved.data.scenariorunner ~= nil) then
+                    if inst.components.scenariorunner == nil then
+                        inst:AddComponent("scenariorunner")
+                    end
+                    if saved.scenario ~= nil then
+                        inst.components.scenariorunner:SetScript(saved.scenario)
+                    end
+                end
+                inst:SetPersistData(saved.data, newents)
+            end
+            return inst
+        end
         function CreateEntity(name)
             local ent = TheSim:CreateEntity()
             local guid = ent:GetGUID()
@@ -1192,6 +1250,7 @@ pub fn boot_world_runtime(
         world.prefab = is_caves and "cave" or "forest"
         world.entity:SetPrefabName(world.prefab)
         world.entity:AddTransform()
+        world.entity:AddSoundEmitter()
         world.entity:AddMap()
         world.entity:AddPathfinder()
         world.entity:AddGroundCreep()
@@ -1323,6 +1382,160 @@ pub fn boot_world_runtime(
         world.state.isnightmarewild = (init_nm == "wild")
         world.state.isnightmaredawn = (init_nm == "dawn")
 
+        -- Phase 4 dynamic multi-day world drivers (`TheWorld.net` unmodified Build 768999
+        -- `clock`, `worldtemperature`, `seasons`, `weather` / `caveweather`, `nightmareclock`).
+        if enable_dynamic_world then
+            world.net.entity:SetCanSleep(false)
+            world.net.persists = false
+            world.net:AddTag("CLASSIFIED")
+
+            -- In standalone single-shard Caves mode, temporarily present `ismastershard = true`
+            -- while constructing `clock` and `seasons` so they advance time/seasons locally
+            -- instead of waiting indefinitely for `secondary_*update` RPCs from a remote shard.
+            local orig_master_shard = world.ismastershard
+            world.ismastershard = true
+            world.net:AddComponent("clock")
+            world.net:AddComponent("worldtemperature")
+            world.net:AddComponent("seasons")
+            world.ismastershard = orig_master_shard
+
+            if is_caves then
+                world.net:AddComponent("caveweather")
+                world.net:AddComponent("nightmareclock")
+                world.net.components.worldtemperature:SetTemperatureMod(
+                    TUNING.CAVES_TEMP_MULT,
+                    TUNING.CAVES_TEMP_LOCUS
+                )
+            else
+                world.net:AddComponent("weather")
+            end
+
+            -- Restore saved snapshot state (or initial ValidatedWorldEnv defaults) via real OnLoad.
+            local seg_d = snap_clock.has_snapshot and snap_clock.segs_day or 0
+            local seg_k = snap_clock.has_snapshot and snap_clock.segs_dusk or 0
+            local seg_n = snap_clock.has_snapshot and snap_clock.segs_night or 0
+            local has_segs = (seg_d + seg_k + seg_n) > 0
+            local clock_data = {
+                cycles = init_cycles,
+                phase = is_caves and init_cavephase or init_phase,
+            }
+            if has_segs then
+                clock_data.segs = { day = seg_d, dusk = seg_k, night = seg_n }
+            end
+            if snap_clock.has_snapshot and (snap_clock.total_time_in_phase or 0) > 0 then
+                clock_data.totaltimeinphase = snap_clock.total_time_in_phase
+                clock_data.remainingtimeinphase = snap_clock.remaining_time_in_phase
+            end
+            if snap_clock.has_snapshot and (snap_clock.moon_phase_cycle or 0) > 0 then
+                clock_data.mooomphasecycle = snap_clock.moon_phase_cycle
+            end
+
+            local season_data = {
+                season = init_season,
+            }
+            if snap_clock.has_snapshot and (snap_clock.elapsed_days_in_season or 0) > 0 then
+                season_data.elapseddaysinseason = snap_clock.elapsed_days_in_season
+            end
+            if snap_clock.has_snapshot and (snap_clock.remaining_days_in_season or 0) > 0 then
+                season_data.remainingdaysinseason = snap_clock.remaining_days_in_season
+            end
+            if world.net.components.seasons.OnLoad then
+                world.net.components.seasons:OnLoad(season_data)
+            end
+            if world.net.components.clock.OnLoad then
+                world.net.components.clock:OnLoad(clock_data)
+            end
+            if init_fullmoon then
+                world:PushEvent("ms_setmoonphase", { moonphase = "full", iswaxing = false })
+            end
+
+            local temp_data = {
+                daylight = (init_phase == "day"),
+                season = init_season,
+                seasontemperature = init_temp,
+                phasetemperature = 0,
+                noisetime = 0,
+            }
+            if world.net.components.worldtemperature.OnLoad then
+                world.net.components.worldtemperature:OnLoad(temp_data)
+            end
+
+            local weather_cmp = is_caves and world.net.components.caveweather or world.net.components.weather
+            if weather_cmp and weather_cmp.OnLoad then
+                local precip = (snap_clock.has_snapshot and snap_clock.precip_type and snap_clock.precip_type ~= "")
+                    and snap_clock.precip_type
+                    or (init_raining and "rain" or (init_snowing and "snow" or "none"))
+                weather_cmp:OnLoad({
+                    temperature = init_temp,
+                    daylight = (init_phase == "day"),
+                    season = init_season,
+                    moisture = init_moisture,
+                    wetness = init_wetness,
+                    wet = init_wetness > 0,
+                    preciptype = precip,
+                    snowlevel = snap_clock.has_snapshot and snap_clock.snow_level or (init_snowing and 0.5 or 0),
+                })
+            end
+
+            if is_caves and world.net.components.nightmareclock and world.net.components.nightmareclock.OnLoad then
+                local nm_data = {
+                    phase = init_nm,
+                }
+                if snap_clock.has_snapshot and (snap_clock.nightmare_remaining_time or 0) > 0 then
+                    nm_data.remainingtimeinphase = snap_clock.nightmare_remaining_time
+                end
+                world.net.components.nightmareclock:OnLoad(nm_data)
+            end
+
+            -- Mirror `prefabs/world_network.lua` PostInit to flush netvars & sync worldstate.
+            world.net:LongUpdate(0)
+            world.net.entity:FlushLocalDirtyNetVars()
+            world.net:LongUpdate(0)
+            world.net.entity:FlushLocalDirtyNetVars()
+            for _, cmp in pairs(world.net.components) do
+                if cmp.OnPostInit ~= nil then
+                    cmp:OnPostInit()
+                end
+            end
+
+            -- Dynamic ambient lighting tracker matching `components/ambientlighting.lua` RGB values.
+            world._sync_dynamic_ambient = function()
+                if has_ambient_override then
+                    return
+                end
+                if is_caves then
+                    TheSim:SetAmbientColour(0, 0, 0)
+                    return
+                end
+                local st = world.state
+                local is_spring = (st.season == "spring")
+                if st.isnight then
+                    if st.isfullmoon then
+                        TheSim:SetAmbientColour(84 / 255, 122 / 255, 156 / 255)
+                    else
+                        TheSim:SetAmbientColour(0, 0, 0)
+                    end
+                elseif st.isdusk then
+                    if is_spring then
+                        TheSim:SetAmbientColour(171 / 255, 146 / 255, 147 / 255)
+                    else
+                        TheSim:SetAmbientColour(150 / 255, 150 / 255, 150 / 255)
+                    end
+                else
+                    if is_spring then
+                        TheSim:SetAmbientColour(255 / 255, 244 / 255, 213 / 255)
+                    else
+                        TheSim:SetAmbientColour(255 / 255, 230 / 255, 158 / 255)
+                    end
+                end
+            end
+            if not has_ambient_override then
+                world:ListenForEvent("phasechanged", world._sync_dynamic_ambient)
+                world:ListenForEvent("moonphasechanged2", world._sync_dynamic_ambient)
+                world:ListenForEvent("seasontick", world._sync_dynamic_ambient)
+            end
+        end
+
         -- PeriodicSpawner checks registration at construction, before its first spawn.
         for _, file in ipairs({ "poop", "guano", "slurtleslime", "mushtree_moonspore" }) do
             LoadPrefabFile(file)
@@ -1363,10 +1576,10 @@ pub fn boot_world_runtime(
             )
         end
 
-        return world.GUID
+        return world.GUID, world.net.GUID
     "##;
 
-    let world_guid_raw: u32 = host
+    let (world_guid_raw, world_net_guid_raw): (u32, u32) = host
         .lua()
         .load(boot_lua)
         .set_name("@dst_sim_boot_world")
@@ -1386,6 +1599,7 @@ pub fn boot_world_runtime(
             env.wetness as f64,
             env.moisture as f64,
             verify_session_owner,
+            snap_tbl,
         ))?;
 
     // Set initial gameplay ambient colour in LightWorld and sync TheWorld collision wall owner.
@@ -1394,13 +1608,22 @@ pub fn boot_world_runtime(
         st.lights
             .set_ambient_colour(ambient_rgb[0], ambient_rgb[1], ambient_rgb[2]);
     }
+    if enable_dynamic_world && !has_ambient_override {
+        host.flush_dirty_netvars()?;
+        host.lua()
+            .load("if TheWorld and TheWorld._sync_dynamic_ambient then TheWorld._sync_dynamic_ambient() end")
+            .exec()?;
+    }
 
     // Re-cache host-to-Lua closures now that real `update.lua` & `OnEntityWake`/`Sleep` are defined!
     host.refresh_cached_callbacks();
 
-    // Wake TheWorld so it is active.
+    // Wake TheWorld (and TheWorld.net when dynamic world drivers are active).
     let world_guid = Guid(world_guid_raw);
     host.call_on_entity_wake(world_guid)?;
+    if enable_dynamic_world {
+        host.call_on_entity_wake(Guid(world_net_guid_raw))?;
+    }
 
     // Mirror topology tags/ids into `TheWorld.topology` for Lua `AreaAware` / `Map:GetTopologyIDAtPoint`.
     sync_topology_to_lua(host)?;

@@ -446,6 +446,8 @@ impl NpzMapData {
                 save_id: None,
                 radius: None,
                 flags: 0,
+                data_lua: None,
+                scenario: None,
             });
         }
 
@@ -466,6 +468,8 @@ impl NpzMapData {
                 save_id: None,
                 radius: None,
                 flags: 0,
+                data_lua: None,
+                scenario: None,
             });
         }
 

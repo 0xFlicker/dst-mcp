@@ -195,6 +195,8 @@ impl ArenaJsonSpec {
                 save_id: None,
                 radius: e.radius,
                 flags: 0,
+                data_lua: None,
+                scenario: None,
             })
             .collect();
 

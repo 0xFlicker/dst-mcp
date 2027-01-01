@@ -1934,6 +1934,8 @@ fn regression_f015_and_f016_hydration_and_saved_world_clock_restoration() {
                 save_id: Some(1),
                 radius: Some(2.35),
                 flags: 0,
+                data_lua: None,
+                scenario: None,
             },
             HydratedEntity {
                 prefab: "custom_unregistered_prop".to_owned(),
@@ -1941,6 +1943,8 @@ fn regression_f015_and_f016_hydration_and_saved_world_clock_restoration() {
                 save_id: Some(2),
                 radius: Some(0.8),
                 flags: 0,
+                data_lua: None,
+                scenario: None,
             },
         ],
     );
@@ -2911,5 +2915,419 @@ fn regression_f018_g1_matched_entity_audit_rejects_unrelated_post_chop_drift() {
     assert!(
         validate_unmatched_entities_complete("G1", &rep_trunc.per_tick[0]).is_err(),
         "F-091: truncated unmatched-entity list hiding a 17th forbidden entity must fail audit"
+    );
+}
+
+#[test]
+fn phase4_dynamic_overworld_clock_fullmoon_seasons_weather() {
+    let Some(scripts_zip) = find_scripts_zip() else {
+        skip_or_fail_live("phase4_dynamic_overworld", "scripts.zip");
+        return;
+    };
+    let scripts = Arc::new(ScriptsArchive::load_zip(&scripts_zip).expect("open scripts.zip"));
+    let anims = core_gameplay_anim_catalog();
+
+    let cfg = SimConfig {
+        world: WorldInput::EmptyFlat {
+            shard: ShardKind::Surface,
+            width: 32,
+            height: 32,
+            default_tile: world_tiles::GRASS,
+        },
+        enable_dynamic_world: true,
+        seed: 4242,
+        ..SimConfig::default()
+    };
+    let mut sim = Simulation::new(cfg, scripts, anims).expect("boot Phase 4 dynamic overworld");
+
+    // 1. Verify authentic world.net components are present and day starts bright.
+    let (has_all, phase0, r0, g0, b0): (bool, String, f64, f64, f64) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local c = TheWorld.net.components
+            local ok = c.clock ~= nil and c.seasons ~= nil and c.worldtemperature ~= nil and c.weather ~= nil
+            local r, g, b = TheSim:GetAmbientColour()
+            return ok, TheWorld.state.phase, r, g, b
+            "#,
+        )
+        .call(())
+        .unwrap();
+    assert!(has_all, "dynamic overworld must attach clock, seasons, worldtemperature, weather");
+    assert_eq!(phase0, "day");
+    assert!(r0 > 0.9 && g0 > 0.8 && b0 > 0.5, "daytime ambient should be sunlit, got ({r0},{g0},{b0})");
+
+    // 2. Step live 30 Hz ticks and verify world.state.time advances organically.
+    let time_before: f64 = sim.host().lua().load("return TheWorld.state.time").call(()).unwrap();
+    for _ in 0..30 {
+        sim.step_tick().unwrap();
+    }
+    let time_after: f64 = sim.host().lua().load("return TheWorld.state.time").call(()).unwrap();
+    assert!(
+        time_after > time_before,
+        "world.state.time must advance organically under step_tick(): before={time_before}, after={time_after}"
+    );
+
+    // 3. Spawn a real pigman, advance day -> dusk -> dark night, verify ambient drops to 0.
+    sim.exec_lua(
+        r#"
+        PHASE4_PIG = SpawnPrefab("pigman")
+        PHASE4_PIG.Transform:SetPosition(4, 0, 0)
+        "#,
+    )
+    .unwrap();
+    sim.step_tick().unwrap();
+
+    // Advance past Day 1 daylight (autumn Day 1 has up to 10 day segs = 300s) into dusk, then night.
+    let time_to_dusk: f64 = sim
+        .host()
+        .lua()
+        .load("return TheWorld.net.components.clock:GetTimeUntilPhase('dusk')")
+        .call(())
+        .unwrap();
+    sim.advance_world_clock((time_to_dusk as f32) + 5.0).unwrap();
+    let (phase_dusk, rd, gd, bd): (String, f64, f64, f64) = sim
+        .host()
+        .lua()
+        .load("local r,g,b = TheSim:GetAmbientColour(); return TheWorld.state.phase, r, g, b")
+        .call(())
+        .unwrap();
+    assert_eq!(phase_dusk, "dusk");
+    assert!(
+        (rd - 150.0 / 255.0).abs() < 0.05 && (gd - 150.0 / 255.0).abs() < 0.05,
+        "dusk ambient should dim to ~0.588, got ({rd},{gd},{bd})"
+    );
+
+    let time_to_night: f64 = sim
+        .host()
+        .lua()
+        .load("return TheWorld.net.components.clock:GetTimeUntilPhase('night')")
+        .call(())
+        .unwrap();
+    sim.advance_world_clock((time_to_night as f32) + 5.0).unwrap();
+    let (phase_night, rn, gn, bn, was_were): (String, f64, f64, f64, bool) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local r,g,b = TheSim:GetAmbientColour()
+            return TheWorld.state.phase, r, g, b, PHASE4_PIG.components.werebeast:IsInWereState()
+            "#,
+        )
+        .call(())
+        .unwrap();
+    assert_eq!(phase_night, "night");
+    assert!(rn < 0.01 && gn < 0.01 && bn < 0.01, "non-fullmoon night must be pitch dark, got ({rn},{gn},{bn})");
+    assert!(!was_were, "pigman must remain normal on a non-fullmoon night");
+
+    // 4. Trigger full moon during night -> ambient rises to full-moon light AND pigman transforms to werepig!
+    sim.exec_lua(r#"TheWorld:PushEvent("ms_setmoonphase", { moonphase = "full", iswaxing = false })"#)
+        .unwrap();
+    for _ in 0..90 {
+        sim.step_tick().unwrap();
+    }
+    let (is_fm, rf, gf, bf, is_were): (bool, f64, f64, f64, bool) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local r,g,b = TheSim:GetAmbientColour()
+            return TheWorld.state.isfullmoon, r, g, b, PHASE4_PIG.components.werebeast:IsInWereState()
+            "#,
+        )
+        .call(())
+        .unwrap();
+    assert!(is_fm, "full moon must be active");
+    assert!(
+        rf > 0.25 && gf > 0.40 && bf > 0.55,
+        "full moon night ambient must brighten to lunar blue, got ({rf},{gf},{bf})"
+    );
+    assert!(is_were, "real Build 768999 pigman must transform into werepig on full moon!");
+
+    // 5. Switch to winter -> advance 4 days into freezing mid-winter -> force winter snowfall!
+    sim.exec_lua(r#"TheWorld:PushEvent("ms_setseason", "winter")"#)
+        .unwrap();
+    sim.advance_world_clock(480.0 * 4.0).unwrap();
+    sim.exec_lua(r#"TheWorld:PushEvent("ms_forceprecipitation", true)"#)
+        .unwrap();
+    sim.advance_world_clock(2.0).unwrap();
+    sim.advance_world_clock(20.0).unwrap();
+    for _ in 0..10 {
+        sim.step_tick().unwrap();
+    }
+    let (season, temp, is_snowing, is_raining): (String, f64, bool, bool) = sim
+        .host()
+        .lua()
+        .load(
+            "return TheWorld.state.season, TheWorld.state.temperature, TheWorld.state.issnowing, TheWorld.state.israining",
+        )
+        .call(())
+        .unwrap();
+    assert_eq!(season, "winter");
+    assert!(
+        temp < 15.0,
+        "winter worldtemperature must drop well below autumn warmth, got {temp:.2}C"
+    );
+    assert!(
+        is_snowing || is_raining,
+        "ms_forceprecipitation must trigger active winter snow or rain"
+    );
+}
+
+#[test]
+fn phase4_dynamic_caves_nightmare_and_weather() {
+    let Some(scripts_zip) = find_scripts_zip() else {
+        skip_or_fail_live("phase4_dynamic_caves", "scripts.zip");
+        return;
+    };
+    let scripts = Arc::new(ScriptsArchive::load_zip(&scripts_zip).expect("open scripts.zip"));
+    let anims = core_gameplay_anim_catalog();
+
+    let cfg = SimConfig {
+        world: WorldInput::EmptyFlat {
+            shard: ShardKind::Caves,
+            width: 32,
+            height: 32,
+            default_tile: world_tiles::CAVE,
+        },
+        enable_dynamic_world: true,
+        seed: 7331,
+        ..SimConfig::default()
+    };
+    let mut sim = Simulation::new(cfg, scripts, anims).expect("boot Phase 4 dynamic caves");
+
+    let (has_all, is_master_shard, rc, gc, bc): (bool, bool, f64, f64, f64) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local c = TheWorld.net.components
+            local ok = c.clock ~= nil and c.seasons ~= nil and c.worldtemperature ~= nil
+                and c.caveweather ~= nil and c.nightmareclock ~= nil
+            local r, g, b = TheSim:GetAmbientColour()
+            return ok, TheWorld.ismastershard, r, g, b
+            "#,
+        )
+        .call(())
+        .unwrap();
+    assert!(has_all, "dynamic caves must attach clock, seasons, worldtemperature, caveweather, nightmareclock");
+    assert!(!is_master_shard, "caves shard must preserve TheWorld.ismastershard == false");
+    assert!(rc < 0.01 && gc < 0.01 && bc < 0.01, "caves ambient must remain pitch dark");
+
+    // Advance nightmare clock through calm -> warn -> wild -> dawn and verify every phase triggers!
+    let mut seen_phases = Vec::new();
+    for _ in 0..24 {
+        let ph: String = sim
+            .host()
+            .lua()
+            .load("return TheWorld.state.nightmarephase")
+            .call(())
+            .unwrap();
+        if seen_phases.last().map(String::as_str) != Some(ph.as_str()) {
+            seen_phases.push(ph);
+        }
+        sim.advance_world_clock(60.0).unwrap();
+    }
+    for required in ["calm", "warn", "wild", "dawn"] {
+        assert!(
+            seen_phases.iter().any(|p| p == required),
+            "nightmareclock must cycle through '{required}', observed: {seen_phases:?}"
+        );
+    }
+
+    // Force cave rain -> start precipitation on first update, then accumulate real wetness!
+    sim.exec_lua(r#"TheWorld:PushEvent("ms_forceprecipitation", true)"#)
+        .unwrap();
+    sim.advance_world_clock(2.0).unwrap();
+    sim.advance_world_clock(45.0).unwrap();
+    let (raining, wetness): (bool, f64) = sim
+        .host()
+        .lua()
+        .load("return TheWorld.state.israining, TheWorld.state.wetness")
+        .call(())
+        .unwrap();
+    assert!(raining, "caveweather must support forced cave rain");
+    assert!(wetness > 0.0, "cave rain must accumulate wetness, got {wetness}");
+}
+
+#[test]
+fn phase4_two_pass_persist_data_and_user_session_restore() {
+    let Some(scripts_zip) = find_scripts_zip() else {
+        skip_or_fail_live("phase4_two_pass_persist", "scripts.zip");
+        return;
+    };
+    let scripts = Arc::new(ScriptsArchive::load_zip(&scripts_zip).expect("open scripts.zip"));
+    let anims = core_gameplay_anim_catalog();
+
+    // Build a LoadedWorld carrying 2-pass persist data:
+    // - rock1 (save_id=501) partially mined to workleft=2
+    // - evergreen (save_id=504) saved as a chopped stump
+    // - pighouse (save_id=502) and pigman (save_id=503) referencing each other via save_id
+    let map = WorldMap::try_new(24, 24, world_tiles::GRASS).unwrap();
+    let entities = vec![
+        HydratedEntity {
+            prefab: "rock1".to_owned(),
+            pos: Vec3::new(6.0, 0.0, 0.0),
+            save_id: Some(501),
+            radius: None,
+            flags: 0,
+            data_lua: Some("{ workable = { workleft = 2 } }".to_owned()),
+            scenario: None,
+        },
+        HydratedEntity {
+            prefab: "evergreen".to_owned(),
+            pos: Vec3::new(9.0, 0.0, 0.0),
+            save_id: Some(504),
+            radius: None,
+            flags: 0,
+            data_lua: Some("{ stump = true }".to_owned()),
+            scenario: None,
+        },
+        HydratedEntity {
+            prefab: "pighouse".to_owned(),
+            pos: Vec3::new(-8.0, 0.0, 0.0),
+            save_id: Some(502),
+            radius: None,
+            flags: 0,
+            data_lua: Some("{ spawner = { childid = 503 } }".to_owned()),
+            scenario: None,
+        },
+        HydratedEntity {
+            prefab: "pigman".to_owned(),
+            pos: Vec3::new(-6.0, 0.0, 0.0),
+            save_id: Some(503),
+            radius: None,
+            flags: 0,
+            data_lua: Some("{ health = { health = 123 } }".to_owned()),
+            scenario: None,
+        },
+    ];
+    let loaded = LoadedWorld::from_parts(
+        ShardKind::Surface,
+        map,
+        RoadManager::new(),
+        TopologyGraph::default(),
+        GroundCreep::new(24, 24),
+        Vec3::ZERO,
+        entities,
+    );
+    let cfg = SimConfig {
+        population_mode: SimPopulationMode::RoiCrop {
+            center: Vec3::ZERO,
+            radius: 32.0,
+        },
+        seed: 9001,
+        ..SimConfig::default()
+    };
+    let mut sim = Simulation::from_loaded_world(cfg, loaded, scripts, anims)
+        .expect("boot 2-pass persisted world");
+
+    let (workleft, is_stump, pig_hp, home_linked): (f64, bool, f64, bool) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local rock, tree, house, pig
+            for _, e in pairs(Ents) do
+                if e.prefab == "rock1" then rock = e
+                elseif e.prefab == "evergreen" then tree = e
+                elseif e.prefab == "pighouse" then house = e
+                elseif e.prefab == "pigman" then pig = e
+                end
+            end
+            local wl = rock and rock.components.workable and rock.components.workable.workleft or -1
+            local stump = tree ~= nil and tree:HasTag("stump") or false
+            local hp = pig and pig.components.health and pig.components.health.currenthealth or -1
+            local linked = (house ~= nil and pig ~= nil
+                and house.components.spawner ~= nil
+                and house.components.spawner.child == pig)
+            return wl, stump, hp, linked
+            "#,
+        )
+        .call(())
+        .unwrap();
+    assert!((workleft - 2.0).abs() < 0.01, "rock1 workleft must be restored to 2, got {workleft}");
+    assert!(is_stump, "evergreen stump flag must be restored by OnLoad");
+    assert!((pig_hp - 123.0).abs() < 0.01, "pigman health must be restored to 123, got {pig_hp}");
+    assert!(home_linked, "LoadPostPass must relink pighouse.components.spawner.child -> pigman!");
+
+    // Restore Wilson's vitals + inventory from a UserSession record via restore_user_session_lua.
+    let wilson_raw: u32 = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local p = SpawnPrefab("wilson")
+            p.Transform:SetPosition(0, 0, 0)
+            ThePlayer = p
+            AllPlayers = { p }
+            return p.GUID
+            "#,
+        )
+        .call(())
+        .unwrap();
+    let wilson_guid = Guid(wilson_raw);
+    sim.set_player_guid(Some(wilson_guid));
+    let user_session_lua = r#"return {
+        prefab = "wilson",
+        data = {
+            health = { health = 73 },
+            hunger = { hunger = 64 },
+            sanity = { current = 88 },
+            inventory = {
+                items = {
+                    [1] = { prefab = "spear", data = { finiteuses = { uses = 42 } } },
+                },
+                equip = {
+                    body = { prefab = "armorwood", data = { armor = { condition = 210 } } },
+                },
+            },
+        },
+    }"#;
+    sim.restore_user_session_lua(wilson_guid, user_session_lua)
+        .expect("restore_user_session_lua must succeed");
+
+    let (hp, hunger, sanity, slot1_prefab, slot1_uses, body_prefab, body_cond): (
+        f64,
+        f64,
+        f64,
+        String,
+        f64,
+        String,
+        f64,
+    ) = sim
+        .host()
+        .lua()
+        .load(
+            r#"
+            local p = ThePlayer
+            local inv = p.components.inventory
+            local s1 = inv:GetItemInSlot(1)
+            local body = inv:GetEquippedItem(EQUIPSLOTS.BODY)
+            return p.components.health.currenthealth,
+                   p.components.hunger.current,
+                   p.components.sanity.current,
+                   s1 and s1.prefab or "",
+                   s1 and s1.components.finiteuses and s1.components.finiteuses:GetUses() or -1,
+                   body and body.prefab or "",
+                   body and body.components.armor and body.components.armor.condition or -1
+            "#,
+        )
+        .call(())
+        .unwrap();
+    assert!((hp - 73.0).abs() < 0.05, "restored health=73, got {hp}");
+    assert!((hunger - 64.0).abs() < 0.05, "restored hunger=64, got {hunger}");
+    assert!((sanity - 88.0).abs() < 0.05, "restored sanity=88, got {sanity}");
+    assert_eq!(slot1_prefab, "spear");
+    assert!((slot1_uses - 42.0).abs() < 0.05, "restored spear uses=42, got {slot1_uses}");
+    assert_eq!(body_prefab, "armorwood");
+    assert!((body_cond - 210.0).abs() < 0.05, "restored armorwood condition=210, got {body_cond}");
+
+    // Sandbox verification: malicious global access in a user session payload must fail closed!
+    let evil_payload = r#"return { data = { pwn = SpawnPrefab("spear") } }"#;
+    assert!(
+        sim.restore_user_session_lua(wilson_guid, evil_payload).is_err(),
+        "zero-global sandbox must reject executable global calls in user session records"
     );
 }

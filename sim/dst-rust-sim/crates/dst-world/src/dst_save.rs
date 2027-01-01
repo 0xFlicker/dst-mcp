@@ -165,6 +165,10 @@ pub struct SaveEntityStub {
     pub z: f32,
     pub id: Option<u32>,
     pub has_data: bool,
+    /// Raw Lua table literal for `data = { ... }` (used by 2-pass `SetPersistData` / `LoadPostPass`).
+    pub data_lua: Option<String>,
+    /// Optional scenario script name (`scenario = "..."`).
+    pub scenario: Option<String>,
 }
 
 /// Complete parsed DST snapshot (map grids, roads, topology, creep, clock, entities, raw Lua).
@@ -393,8 +397,8 @@ pub fn parse_dst_save_bytes(
         .unwrap_or_default();
     clock.validate()?;
 
-    // Parse entity stubs and locate default spawn point (multiplayer_portal / cave_exit).
-    let mut entities = Vec::new();
+    // Parse all entity stubs and locate default spawn point (multiplayer_portal / cave_exit).
+    let mut all_entities = Vec::new();
     let mut spawn_pos: Option<Vec3> = None;
 
     for (prefab, ents_inner) in iter_ent_tablefunctions(&src) {
@@ -414,39 +418,92 @@ pub fn parse_dst_save_bytes(
             let mut z = 0.0f32;
             let mut id = None;
             let mut has_data = false;
+            let mut data_lua = None;
+            let mut scenario = None;
             for (fk, fv) in iter_top_level_fields(rec_inner) {
                 match fk {
                     "x" => x = parse_lua_f32(fv).unwrap_or(0.0),
                     "y" => y = parse_lua_f32(fv).unwrap_or(0.0),
                     "z" => z = parse_lua_f32(fv).unwrap_or(0.0),
                     "id" => id = parse_lua_u32(fv),
-                    "data" => has_data = true,
+                    "data" => {
+                        has_data = true;
+                        let trimmed = fv.trim();
+                        if trimmed.starts_with('{') && trimmed.ends_with('}') {
+                            data_lua = Some(trimmed.to_string());
+                        }
+                    }
+                    "scenario" => scenario = parse_lua_string(fv),
                     _ => {}
                 }
             }
             if is_spawn_anchor && spawn_pos.is_none() {
                 spawn_pos = Some(Vec3::new(x, y, z));
             }
-            let keep = match population {
-                PopulationMode::FullWorld => true,
-                PopulationMode::RegionCropped { center, radius } => {
-                    let dx = x - center.x;
-                    let dz = z - center.z;
-                    dx * dx + dz * dz <= radius * radius
-                }
-            };
-            if keep {
-                entities.push(SaveEntityStub {
-                    prefab: prefab.to_string(),
-                    x,
-                    y,
-                    z,
-                    id,
-                    has_data,
-                });
-            }
+            all_entities.push(SaveEntityStub {
+                prefab: prefab.to_string(),
+                x,
+                y,
+                z,
+                id,
+                has_data,
+                data_lua,
+                scenario,
+            });
         }
     }
+
+    // Apply population mode with ROI save-ID dependency closure so referenced herd/home/tracker/
+    // container entities outside the spatial crop remain resolvable during LoadPostPass.
+    let entities = match population {
+        PopulationMode::FullWorld => all_entities,
+        PopulationMode::RegionCropped { center, radius } => {
+            let r2 = radius * radius;
+            let mut id_to_idx: HashMap<u32, usize> = HashMap::new();
+            for (idx, stub) in all_entities.iter().enumerate() {
+                if let Some(sid) = stub.id {
+                    id_to_idx.insert(sid, idx);
+                }
+            }
+            let mut keep = vec![false; all_entities.len()];
+            let mut queue = std::collections::VecDeque::new();
+            for (idx, stub) in all_entities.iter().enumerate() {
+                let dx = stub.x - center.x;
+                let dz = stub.z - center.z;
+                if dx * dx + dz * dz <= r2 {
+                    keep[idx] = true;
+                    queue.push_back(idx);
+                }
+            }
+            // BFS closure over numeric save-ID references inside `data_lua` (capped at 4096 extras).
+            let mut closure_added = 0usize;
+            const MAX_ROI_CLOSURE_EXTRAS: usize = 4096;
+            while let Some(cur) = queue.pop_front() {
+                if closure_added >= MAX_ROI_CLOSURE_EXTRAS {
+                    break;
+                }
+                if let Some(ref lua_str) = all_entities[cur].data_lua {
+                    for cand_id in extract_candidate_save_ids(lua_str) {
+                        if let Some(&dep_idx) = id_to_idx.get(&cand_id) {
+                            if !keep[dep_idx] {
+                                keep[dep_idx] = true;
+                                queue.push_back(dep_idx);
+                                closure_added += 1;
+                                if closure_added >= MAX_ROI_CLOSURE_EXTRAS {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            all_entities
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, e)| if keep[i] { Some(e) } else { None })
+                .collect()
+        }
+    };
 
     // If a player UserSession was supplied, prefer Wilson's saved position as spawn_pos.
     if let Some(ref ps) = player_session {
@@ -488,6 +545,8 @@ impl ParsedDstSave {
                 save_id: e.id,
                 radius: None,
                 flags: 0,
+                data_lua: e.data_lua,
+                scenario: e.scenario,
             })
             .collect();
         let mut loaded = LoadedWorld::from_parts(
@@ -765,4 +824,54 @@ fn extract_player_pos_from_lua(lua_src: &str) -> Option<Vec3> {
         }
     }
     Some(Vec3::new(x?, y, z?))
+}
+
+/// Extracts candidate positive `u32` entity save-IDs referenced inside a raw Lua `data = { ... }`
+/// literal (skipping string literals and floating-point numbers) for ROI dependency closure.
+fn extract_candidate_save_ids(lua_src: &str) -> Vec<u32> {
+    let bytes = lua_src.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    let n = bytes.len();
+    while i < n {
+        let b = bytes[i];
+        // Skip quoted strings cleanly.
+        if b == b'"' || b == b'\'' {
+            let quote = b;
+            i += 1;
+            while i < n {
+                if bytes[i] == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == quote {
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        // Check integer token boundary (not preceded by identifier char, '.', or '-').
+        if b.is_ascii_digit() {
+            let prev = if i > 0 { bytes[i - 1] } else { b' ' };
+            let start = i;
+            while i < n && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let next = if i < n { bytes[i] } else { b' ' };
+            let bad_prev = prev.is_ascii_alphanumeric() || prev == b'_' || prev == b'.' || prev == b'-';
+            let bad_next = next.is_ascii_alphanumeric() || next == b'_' || next == b'.';
+            if !bad_prev && !bad_next {
+                if let Ok(val) = lua_src[start..i].parse::<u32>() {
+                    if val > 0 {
+                        out.push(val);
+                    }
+                }
+            }
+            continue;
+        }
+        i += 1;
+    }
+    out
 }

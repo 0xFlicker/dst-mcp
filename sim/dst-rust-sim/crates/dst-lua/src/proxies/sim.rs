@@ -246,6 +246,7 @@ impl UserData for TheSimProxy {
                 .set_ambient_colour(r as f32, g as f32, b as f32);
             Ok(())
         });
+        methods.add_method("HandleAllSnowSymbols", |_, _, _show: mlua::Value| Ok(()));
         methods.add_method(
             "SetVisualAmbientColour",
             |_, this, (r, g, b): (f64, f64, f64)| {

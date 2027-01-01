@@ -117,13 +117,17 @@ impl WorldSource {
 }
 
 /// Canonical entity spawn record produced by any [`WorldSource`] loader.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct HydratedEntity {
     pub prefab: String,
     pub pos: Vec3,
     pub save_id: Option<u32>,
     pub radius: Option<f32>,
     pub flags: u8,
+    /// Raw saved Lua table literal from `ents.<prefab>[i].data` (`SetPersistData` / `LoadPostPass`).
+    pub data_lua: Option<String>,
+    /// Optional saved scenario script name (`ents.<prefab>[i].scenario`).
+    pub scenario: Option<String>,
 }
 
 /// Complete hydrated world subsystems ready to attach into `dst-lua` / `dst-sim`.

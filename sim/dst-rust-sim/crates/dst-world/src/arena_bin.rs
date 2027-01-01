@@ -407,6 +407,8 @@ impl CombatArenaBank {
                 save_id: None,
                 radius: Some(o.radius),
                 flags: o.flags,
+                data_lua: None,
+                scenario: None,
             });
         }
 
@@ -419,6 +421,8 @@ impl CombatArenaBank {
                 save_id: None,
                 radius: Some(l.radius),
                 flags: l.flags,
+                data_lua: None,
+                scenario: None,
             });
             arena_lights.push(LightEmitter {
                 guid: Guid(synth_guid),
@@ -447,6 +451,8 @@ impl CombatArenaBank {
                 save_id: None,
                 radius: Some(w.radius),
                 flags: w.flags,
+                data_lua: None,
+                scenario: None,
             });
         }
 

@@ -1794,3 +1794,106 @@ fn local_player_anchors() {
         eprintln!("{file}: {count} clear spawns");
     }
 }
+
+#[test]
+fn test_phase4_save_retains_data_lua_scenario_and_roi_dependency_closure() {
+    let tiles_b64 = save_codec::encode_vrsn_u16_grid(&[world_tiles::GRASS; 16]);
+    let td_b64 = save_codec::encode_vrsn_u16_grid(&[0u16; 16]);
+    let nav_b64 = save_codec::encode_vrsn_u16_grid(&[0u16; 16]);
+    let nid_b64 = save_codec::encode_vrsn_u16_grid(&[1u16; 16]);
+    let creep_b64 = save_codec::encode_ground_creep_raw(&[0u16; 16]);
+
+    // Entity 1001 (pigman at origin, inside ROI) references out-of-ROI home 2002 (pighouse at x=120),
+    // which in turn references out-of-ROI chest 3003 (at x=140). Unrelated tree 4004 (at x=150)
+    // must NOT be pulled into the ROI closure!
+    let save_lua = format!(
+        r#"local savedata = {{}}
+local tablefunctions = {{}}
+tablefunctions["meta_fn"] = function()
+return {{build_version="768999",level_id="SURVIVAL_TOGETHER",seed=777,session_identifier="PHASE4CLOSURE"}}
+end
+savedata["meta"] = tablefunctions["meta_fn"]()
+tablefunctions["map_fn"] = function()
+return {{
+  tiles="{tiles_b64}",
+  tiledata="{td_b64}",
+  nav="{nav_b64}",
+  nodeidtilemap="{nid_b64}",
+  width=4,
+  height=4,
+  has_ocean=true,
+  topology={{ids={{"Start"}},nodes={{{{x=0,y=0,cent={{0,0}},poly={{{{-8,-8}},{{8,-8}},{{8,8}},{{-8,8}}}},tags={{}}}}}},edges={{}}}},
+  persistdata={{groundcreep="{creep_b64}"}},
+  roads={{}},
+  prefab="forest"
+}}
+end
+savedata["map"] = tablefunctions["map_fn"]()
+tablefunctions["ents_multiplayer_portal_fn"] = function()
+return {{{{id=100,x=0,z=0}}}}
+end
+tablefunctions["ents_pigman_fn"] = function()
+return {{{{id=1001,x=2,z=0,data={{homeseeker={{home=2002}},health={{health=250}}}}}}}}
+end
+tablefunctions["ents_pighouse_fn"] = function()
+return {{{{id=2002,x=120,z=0,scenario="chest_trap",data={{spawner={{childid=1001}},linked_stash=3003}}}}}}
+end
+tablefunctions["ents_treasurechest_fn"] = function()
+return {{{{id=3003,x=140,z=0,data={{container={{items={{[1]={{prefab="goldnugget"}}}}}}}}}}}}
+end
+tablefunctions["ents_evergreen_fn"] = function()
+return {{{{id=4004,x=150,z=0,data={{workable={{workleft=5}}}}}}}}
+end
+return savedata
+"#
+    );
+
+    let env = save_codec::encode_envelope(save_lua.as_bytes()).unwrap();
+    let tmp = std::env::temp_dir().join("dst_phase4_roi_closure_save");
+    std::fs::write(&tmp, &env).unwrap();
+
+    let cropped = load_dst_save(
+        &tmp,
+        None,
+        Some(ShardKind::Surface),
+        PopulationMode::RegionCropped {
+            center: Vec3::ZERO,
+            radius: 16.0,
+        },
+    )
+    .unwrap();
+    let _ = std::fs::remove_file(&tmp);
+
+    let ids: Vec<u32> = cropped.entities.iter().filter_map(|e| e.id).collect();
+    assert!(ids.contains(&100), "portal inside ROI must be kept");
+    assert!(ids.contains(&1001), "pigman inside ROI must be kept");
+    assert!(
+        ids.contains(&2002),
+        "out-of-ROI pighouse referenced by pigman.data must be pulled in by ROI dependency closure"
+    );
+    assert!(
+        ids.contains(&3003),
+        "transitive reference treasurechest 3003 must be pulled in by BFS closure"
+    );
+    assert!(
+        !ids.contains(&4004),
+        "unreferenced out-of-ROI evergreen 4004 must remain excluded"
+    );
+
+    let loaded = cropped.into_loaded_world();
+    let house = loaded
+        .entities
+        .iter()
+        .find(|e| e.save_id == Some(2002))
+        .expect("pighouse in hydrated entities");
+    assert_eq!(house.scenario.as_deref(), Some("chest_trap"));
+    assert!(
+        house
+            .data_lua
+            .as_deref()
+            .unwrap_or("")
+            .contains("childid=1001"),
+        "pighouse data_lua must be preserved on HydratedEntity, got {:?}",
+        house.data_lua
+    );
+}

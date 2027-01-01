@@ -87,6 +87,10 @@ pub struct SimConfig {
     pub auto_reveal_minimap: bool,
     /// Optional override for initial gameplay ambient RGB (`None` uses DST day/cave defaults).
     pub ambient_rgb: Option<[f32; 3]>,
+    /// Enables dynamic `TheWorld.net` drivers (`clock`, `seasons`, `nightmareclock`, `weather` /
+    /// `caveweather`) advancing multi-day cycles, diurnal ambient lighting, full-moon transitions,
+    /// temperature/rain/acid-rain exposure, and Ruins nightmare phases in real time.
+    pub enable_dynamic_world: bool,
 }
 
 impl Default for SimConfig {
@@ -102,6 +106,7 @@ impl Default for SimConfig {
             enable_activation_hysteresis: true,
             auto_reveal_minimap: true,
             ambient_rgb: None,
+            enable_dynamic_world: false,
         }
     }
 }

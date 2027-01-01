@@ -3708,6 +3708,8 @@ mod tests {
                 radius: Some(1.0),
                 flags: 0,
                 save_id: None,
+                data_lua: None,
+                scenario: None,
             },
         );
         env.obstacles.push(blocker);

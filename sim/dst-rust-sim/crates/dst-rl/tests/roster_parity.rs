@@ -34,6 +34,8 @@ fn boot(shard: ShardKind, prefabs: &[&str]) -> Option<(Simulation, Guid)> {
                 save_id: None,
                 radius: None,
                 flags: 0,
+                data_lua: None,
+                scenario: None,
             }
         })
         .collect();

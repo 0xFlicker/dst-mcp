@@ -808,6 +808,8 @@ pub struct Simulation {
     summary: WorldSummary,
     hydrated_entities: Vec<HydratedEntity>,
     hydrated_guids: Vec<Guid>,
+    /// Optional decoded `SerializeUserSession` Lua record from the loaded save (Phase 4).
+    player_session_lua: Option<String>,
     /// Independent committed tile baseline for the active `ReplayWriter` (`F-039`).
     recorder_tile_tracker: TileDeltaTracker,
     /// Separate tile baseline for manual `capture_replay_frame` calls so manual captures never
@@ -919,6 +921,10 @@ impl Simulation {
         let tile_checksum = loaded.map.tile_checksum();
         let saved_clock = loaded.clock.clone();
         let hydrated_entities = loaded.entities.clone();
+        let player_session_lua = loaded
+            .player_session
+            .as_ref()
+            .map(|s| s.lua_source.clone());
         let recorder_tile_tracker = TileDeltaTracker::from_map(&loaded.map);
         let manual_tile_tracker = recorder_tile_tracker.clone();
 
@@ -926,8 +932,13 @@ impl Simulation {
         let state = HostState::from_loaded_world(cfg.seed, loaded, shared_anims, physics);
         let host = DstLuaHost::new(shared_scripts, state)?;
 
-        let (world_guid, validated_env) =
-            boot_world_runtime(&host, shard, saved_clock.as_ref(), cfg.ambient_rgb)?;
+        let (world_guid, validated_env) = boot_world_runtime(
+            &host,
+            shard,
+            saved_clock.as_ref(),
+            cfg.ambient_rgb,
+            cfg.enable_dynamic_world,
+        )?;
         let rpc_handlers = RpcHandlers::compile(host.lua())?;
 
         // Actually populate `loaded.entities` into the live `HostState` (`EntityStore` +
@@ -985,6 +996,7 @@ impl Simulation {
             summary,
             hydrated_entities,
             hydrated_guids,
+            player_session_lua,
             recorder_tile_tracker,
             manual_tile_tracker: RefCell::new(manual_tile_tracker),
         })
@@ -1535,6 +1547,111 @@ impl Simulation {
     pub fn config(&self) -> &SimConfig {
         &self.config
     }
+
+    /// Fast-forwards dynamic `TheWorld.net` components (`clock`, `seasons`, `worldtemperature`,
+    /// `weather`/`caveweather`, `nightmareclock`) by `dt_secs` via Klei's native `LongUpdate(dt)`
+    /// and flushes dirty netvars + dynamic ambient lighting.
+    pub fn advance_world_clock(&mut self, dt_secs: f32) -> Result<(), SimError> {
+        if !dt_secs.is_finite() || dt_secs < 0.0 {
+            return Err(SimError::InvalidConfig(format!(
+                "advance_world_clock requires finite non-negative dt_secs, got {dt_secs}"
+            )));
+        }
+        let lua = self.host.lua();
+        let f: Function = lua
+            .load(
+                r#"
+                local dt = ...
+                if TheWorld == nil or TheWorld.net == nil then
+                    error("advance_world_clock requires an active TheWorld.net")
+                end
+                if TheWorld.net.components == nil or TheWorld.net.components.clock == nil then
+                    error("advance_world_clock requires SimConfig::enable_dynamic_world = true")
+                end
+                TheWorld.net:LongUpdate(dt)
+                TheWorld.net.entity:FlushLocalDirtyNetVars()
+                -- Second zero-dt pass emits `phasechanged`/`cycleschanged`/`moonphasechanged2`
+                -- for any netvar dirty flags raised during `LongUpdate(dt)`.
+                TheWorld.net:LongUpdate(0)
+                TheWorld.net.entity:FlushLocalDirtyNetVars()
+                "#,
+            )
+            .set_name("@dst_sim_advance_world_clock")
+            .into_function()?;
+        f.call::<()>(dt_secs as f64)?;
+        self.host.flush_dirty_netvars()?;
+        self.host
+            .lua()
+            .load("if TheWorld and TheWorld._sync_dynamic_ambient then TheWorld._sync_dynamic_ambient() end")
+            .exec()?;
+        Ok(())
+    }
+
+    /// Restores the saved `SerializeUserSession` Lua payload captured from the loaded DST save
+    /// onto `player_guid` using a strict sandboxed decoder + `SetPersistData` / `LoadPostPass`.
+    /// Returns `Ok(true)` when a user session was present and restored, `Ok(false)` when none.
+    pub fn restore_user_session(&mut self, player_guid: Guid) -> Result<bool, SimError> {
+        let Some(src) = self.player_session_lua.clone() else {
+            return Ok(false);
+        };
+        self.restore_user_session_lua(player_guid, &src)?;
+        Ok(true)
+    }
+
+    /// Restores an arbitrary `SerializeUserSession` / `GetSaveRecord` Lua payload string onto
+    /// `player_guid` (`POPULATING = true` -> sandboxed decode -> `SetPersistData` -> `LoadPostPass`).
+    pub fn restore_user_session_lua(
+        &mut self,
+        player_guid: Guid,
+        lua_source: &str,
+    ) -> Result<(), SimError> {
+        let lua = self.host.lua();
+        let restore_fn: Function = lua
+            .load(
+                r#"
+                local pguid, src = ...
+                local player = Ents[pguid]
+                if player == nil or not player:IsValid() then
+                    error("restore_user_session_lua: invalid player GUID " .. tostring(pguid))
+                end
+                local loader, load_err = loadstring(src, "@user_session_record")
+                if not loader then
+                    error("restore_user_session_lua: syntax error: " .. tostring(load_err))
+                end
+                -- Strict zero-global sandbox for saved DataDumper table literals.
+                setfenv(loader, {})
+                local ok_dec, record = pcall(loader)
+                if not ok_dec or type(record) ~= "table" then
+                    error("restore_user_session_lua: failed to decode save table: " .. tostring(record))
+                end
+                local data = record.data or record
+                if type(data) ~= "table" then
+                    error("restore_user_session_lua: decoded record has non-table data")
+                end
+                local prev_pop = POPULATING
+                POPULATING = true
+                local ok_apply, apply_err = pcall(function()
+                    local newents = {}
+                    if record.id ~= nil then
+                        newents[record.id] = { entity = player, data = data }
+                    end
+                    player:SetPersistData(data, newents)
+                    if player.LoadPostPass ~= nil then
+                        player:LoadPostPass(newents, data)
+                    end
+                end)
+                POPULATING = prev_pop
+                if not ok_apply then
+                    error("restore_user_session_lua: SetPersistData/LoadPostPass failed: " .. tostring(apply_err))
+                end
+                "#,
+            )
+            .set_name("@dst_sim_restore_user_session")
+            .into_function()?;
+        restore_fn.call::<()>((player_guid.0, lua_source))?;
+        self.host.flush_dirty_netvars()?;
+        Ok(())
+    }
 }
 
 impl Drop for Simulation {
@@ -1580,12 +1697,21 @@ fn hydrate_loaded_entities(
     let lua = host.lua();
     let specs = lua.create_table_with_capacity(entities.len(), 0)?;
     for (i, he) in entities.iter().enumerate() {
-        let row = lua.create_table_with_capacity(0, 6)?;
+        let row = lua.create_table_with_capacity(0, 9)?;
         row.raw_set("prefab", he.prefab.as_str())?;
         row.raw_set("x", he.pos.x as f64)?;
         row.raw_set("y", he.pos.y as f64)?;
         row.raw_set("z", he.pos.z as f64)?;
         row.raw_set("radius", he.radius.unwrap_or(0.0) as f64)?;
+        if let Some(sid) = he.save_id {
+            row.raw_set("save_id", sid)?;
+        }
+        if let Some(ref dlua) = he.data_lua {
+            row.raw_set("data_lua", dlua.as_str())?;
+        }
+        if let Some(ref scen) = he.scenario {
+            row.raw_set("scenario", scen.as_str())?;
+        }
         let near_active =
             allow_all_full || he.pos.dist_sq_xz(full_prefab_center) <= SLEEP_RADIUS_SQ;
         row.raw_set(
@@ -1602,46 +1728,114 @@ fn hydrate_loaded_entities(
             local guids = {}
             local full_count = 0
             local rec_count = 0
-            for i = 1, #specs do
-                local s = specs[i]
-                local inst = nil
-                local is_full = false
-                if s.try_full then
-                    -- Required active gameplay prefab (`F-015`): propagate any spawn failure cleanly!
-                    local ok, spawned = pcall(SpawnPrefab, s.prefab)
-                    if not ok then
-                        error(string.format(
-                            "required gameplay prefab '%s' at (%.2f, %.2f, %.2f) failed to spawn: %s",
-                            tostring(s.prefab), s.x, s.y, s.z, tostring(spawned)
-                        ))
+            local newents = {}
+            local postpass_list = {}
+
+            local function decode_persist_table(src)
+                if type(src) ~= "string" or #src == 0 then
+                    return nil
+                end
+                local loader = loadstring("return " .. src, "@save_entity_data")
+                if not loader then
+                    return nil
+                end
+                -- Strict empty-env sandbox: DataDumper literals contain no globals or calls.
+                setfenv(loader, {})
+                local ok, tbl = pcall(loader)
+                if ok and type(tbl) == "table" then
+                    return tbl
+                end
+                return nil
+            end
+
+            local prev_pop = POPULATING
+            POPULATING = true
+            local ok_all, err_all = pcall(function()
+                -- Pass 1: Spawn entities & index `newents[save_id]` under `POPULATING = true`.
+                for i = 1, #specs do
+                    local s = specs[i]
+                    local inst = nil
+                    local is_full = false
+                    if s.try_full then
+                        -- Required active gameplay prefab (`F-015`): propagate any spawn failure cleanly!
+                        local ok, spawned = pcall(SpawnPrefab, s.prefab)
+                        if not ok then
+                            error(string.format(
+                                "required gameplay prefab '%s' at (%.2f, %.2f, %.2f) failed to spawn: %s",
+                                tostring(s.prefab), s.x, s.y, s.z, tostring(spawned)
+                            ))
+                        end
+                        if spawned == nil or not spawned:IsValid() then
+                            error(string.format(
+                                "required gameplay prefab '%s' at (%.2f, %.2f, %.2f) returned nil or invalid entity",
+                                tostring(s.prefab), s.x, s.y, s.z
+                            ))
+                        end
+                        inst = spawned
+                        is_full = true
+                    else
+                        -- Deliberately lightweight background/unregistered entity record
+                        inst = CreateEntity(s.prefab)
+                        inst:SetPrefabName(s.prefab)
+                        inst.entity:AddTransform()
+                        if s.radius and s.radius > 0 then
+                            MakeObstaclePhysics(inst, s.radius)
+                        end
                     end
-                    if spawned == nil or not spawned:IsValid() then
-                        error(string.format(
-                            "required gameplay prefab '%s' at (%.2f, %.2f, %.2f) returned nil or invalid entity",
-                            tostring(s.prefab), s.x, s.y, s.z
-                        ))
+                    if inst.Transform then
+                        inst.Transform:SetPosition(s.x, s.y, s.z)
                     end
-                    inst = spawned
-                    is_full = true
-                else
-                    -- Deliberately lightweight background/unregistered entity record
-                    inst = CreateEntity(s.prefab)
-                    inst:SetPrefabName(s.prefab)
-                    inst.entity:AddTransform()
-                    if s.radius and s.radius > 0 then
-                        MakeObstaclePhysics(inst, s.radius)
+                    local decoded_data = is_full and decode_persist_table(s.data_lua) or nil
+                    if s.save_id ~= nil then
+                        newents[s.save_id] = { entity = inst, data = decoded_data }
+                    end
+                    if is_full and (decoded_data ~= nil or s.scenario ~= nil) then
+                        postpass_list[#postpass_list + 1] = {
+                            inst = inst,
+                            data = decoded_data,
+                            scenario = s.scenario,
+                        }
+                    end
+                    inst.sleepstatepending = true
+                    guids[#guids + 1] = inst.GUID
+                    if is_full then
+                        full_count = full_count + 1
+                    else
+                        rec_count = rec_count + 1
                     end
                 end
-                if inst.Transform then
-                    inst.Transform:SetPosition(s.x, s.y, s.z)
+
+                -- Pass 2a: Restore component persist data (`SetPersistData`) once `newents` is populated.
+                for i = 1, #postpass_list do
+                    local entry = postpass_list[i]
+                    local inst = entry.inst
+                    if inst ~= nil and inst:IsValid() then
+                        if entry.data ~= nil and inst.SetPersistData ~= nil then
+                            pcall(inst.SetPersistData, inst, entry.data, newents)
+                        end
+                        if entry.scenario ~= nil and inst.AddComponent ~= nil then
+                            pcall(function()
+                                if inst.components.scenariorunner == nil then
+                                    inst:AddComponent("scenariorunner")
+                                end
+                                inst.components.scenariorunner:SetScript(entry.scenario)
+                            end)
+                        end
+                    end
                 end
-                inst.sleepstatepending = true
-                guids[#guids + 1] = inst.GUID
-                if is_full then
-                    full_count = full_count + 1
-                else
-                    rec_count = rec_count + 1
+
+                -- Pass 2b: Cross-entity reference linking (`LoadPostPass`: homeseeker, herd, follower, container).
+                for i = 1, #postpass_list do
+                    local entry = postpass_list[i]
+                    local inst = entry.inst
+                    if inst ~= nil and inst:IsValid() and inst.LoadPostPass ~= nil then
+                        pcall(inst.LoadPostPass, inst, newents, entry.data)
+                    end
                 end
+            end)
+            POPULATING = prev_pop
+            if not ok_all then
+                error(err_all)
             end
             return guids, full_count, rec_count
             "#,
@@ -1925,6 +2119,8 @@ mod tests {
             save_id: Some(101),
             radius: Some(2.35),
             flags: 0,
+            data_lua: None,
+            scenario: None,
         }];
         let err = hydrate_loaded_entities(
             sim.host(),
