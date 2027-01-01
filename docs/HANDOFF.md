@@ -1,7 +1,7 @@
 # Unified Handoff & Next-Stage Plan: DST MCP + `dst-rust-sim` (`dst_native_v1`)
 
 > **Single authoritative handoff document** (collapsed from root `docs/HANDOFF.md` and `sim/dst-rust-sim/docs/HANDOFF.md` after merging the 10-crate full-game Rust DST simulator into `sim/dst-rust-sim/` at `9cb09cc`..`ac192d6`).
-> **Last updated:** December 31, 2026 (evening experiments based on `2ef9e8c`, DST Build `768999`).
+> **Last updated:** January 1, 2027 (New Year campaign through `23e8167`, DST Build `768999` / live client `770015`).
 
 ---
 
@@ -10,6 +10,50 @@
 **Active Objective:** Train realistic **`dst_native_v1.2`** (`schema_version = 3`, `obs[2347]`, Wilson `wilson_torch_7` Torch Toss, portable-light recovery gate, hot-spawned mobs, `spore_moon` hazard cues) Overworld (`29` scenarios: `14` Stage A + `15` Stage B, incl. T1–T3 spider dens, seasonal randomization, and night-sleeping non-charged voltgoats) and Caves (`22` scenarios) combat/survival policies (`55` total incl. `4` base; randomized `T0_BARE`–`T4_RUINS` kits with ~22% `cane` in `T2+`, `TargetMobs` + `is_designated_target`, and zero-cheat Actor-Side Risk Advisor) on the **WSL2 CUDA target (Ubuntu + NVIDIA RTX 3070 8 GiB, Intel i9-9900K 8C/16T, 15 GiB WSL2 RAM)** via a `pueue` single-GPU queue as the primary free driver, Colab A100/L4 for burst compute when available, and Mac M5 Max for dev/test. The operator has also authorized concurrent native Ancient Guardian training. Use the explicit `ancient_guardian` scenario in both pools, outside the Caves stage preset.
 
 Live expedition trials remain **closed cleanly** (`0` DST servers, `0` Steam clients, `0` stale map-model servers). Pure MapUNet v3 + Adapter `0.29.0` live `r8` combat remain intact on `main`.
+
+### January 1, 2027 — New Year Campaign Completion Handoff (`0238157`..`23e8167`)
+
+The New Year `/goal` campaign is complete and cleanly torn down (`0` DST servers/clients/bridge/`serve.py`/Chrome processes, WSL `pueue` idle, `.local/guardian-fight-checkpoint` preserved untouched). All three `dst_native_v1.2` stock champions are locked and independently Mac-verified, the 2.5D/2D viewer v3 is live on WSL2 `:8780`, and real live Steam DST trials on Windows `BORG-PC` verified end-to-end zero-cheat execution with Lag Compensation OFF.
+
+#### 1. Committed Mainline Milestones (unpushed on `main`)
+- **`0238157`** — Core Sim & Trainer: `charge_barrier` entity-slot prioritization lifting late-fight AG pillar visibility (`0.57% → 99.05%`) and falling rocks (`0.49% → 99.04%`) with `29/29` bit-exact Overworld parity; authoritative Charlie ABI/gate; `--critic-warmup-updates`.
+- **`d83441f`** — Train Monitor collapsible sidebar UI (`sim/train_monitor/`).
+- **`0cea3ec`** — Compact zstd Telemetry v2 `.rl.jsonl.zst` sidecars, cross-compatible `dst-viewer convert` & `compact` CLI, and initial 2.5D WebGL2 Cinematic Replay Viewer + headless MP4 exporter (`scripts/export-cinematic.mjs`).
+- **`816b2c8`** — `dst_native_v1.2` Live-Trial Champion Suite (`scripts/native-rl-trial.mjs`), bit-exact C-ABI client snapshot encoder (`dst_encode_client_snapshot_json`), loopback policy server (`sim/native_train/serve.py`), and zero-cheat Lua live host (`mod/scripts/dst_mcp/native_rl_host.lua`).
+- **`3378deb`, `7c8c9d9`, `23e8167`** — 2.5D/2D Replay Viewer v2 & v3 polish: true DST pitch-black darkness by default (`L` / `Light: DST Dark` toggle in both 2.5D & 2D + `--lighting dst|bright` exporter), ground-pinned Klei `origin_y` pivots + `150 px/u` DST relative scales, 67-item packed `gear_atlas.png` + Wilson affine bone sockets (`swap_object`/`swap_hat`/`swap_body` + dual-layer backpack), `Q`/`E` `±45°` smooth camera orbit + `? Keys` cheatsheet, obsidian Cave chasm + uneven fBm turf contours, multi-page `448×448` high-res boss sheets (`minotaur` 6 pages = `2.5×` linear sharpness; `deerclops`/`dragonfly`/`bearger` `384×384`), `ruins_cavein_obstacle` shatter anims + `cave_fern` variants, exact `- ts * 0.5` DST tile-center alignment across 2.5D & 2D, and calm scrolling multi-line `#policyGraph` above the 3 Risk Advisor cards (`P(win)`, `P(death 5s)`, `E[dmg 5s]`).
+- **`a503047` & `4ef792a`** — Real live Steam DST integration fixes caught during `BORG-PC` trials: zero-cheat public DST item stats (`weapon_dmg` incl. Ham Bat perish scaling, `armor_absorb`, `speed_mult`, `eat_hp`/`eat_hunger`/`eat_sanity` with DST staleness rules) + backpack `GetOverflowContainer()`, single persistent inference worker with automatic CUDA startup warmup (`warmup_ms` ~`2.4s`), `--telemetry-compression auto` zstd→gzip fallback, `dst_observe({ raw: true })` + post-disarm receipt poll, and Lag-Comp-OFF `noforce = action.canforce` on `LeftClick`/`RightClick` RPCs (eliminating attack-in-place).
+
+#### 2. Locked `dst_native_v1.2` Stock Champions (Independently Mac-Verified, WSL `pueue` Idle)
+- **Overworld (`ow_distill_ny1_best.pt`, `sha256: c56938093df9...`):**
+  - Independent Mac 116-ep eval: **`91 / 116` (`78.45%`) safe wins** (`+4` vs `87/116` baseline), `0` Charlie, `15` clean, `mean_dmg = 39.41`, `ow_s1_tentacle_solo 0/4 → 4/4` (incl. `0.0 dmg` clean win on seed `1000035`). `--mock-e2e` PASS.
+  - Honest remaining gaps: `ow_s2_clockwork_pair` (`0/4`), `ow_s2_spider_pack_den` (`0/4`), `ow_s2_clockwork_trio_hambat` (`1/4`), `ow_s2_beefalo_herd_split` (`1/4`), `ow_s2_killerbee_frog_group` (`1/4`), `ow_s2_spider_den_t3` (`1/4`), `ow_s2_stand_ground` (`2/4`).
+- **Caves (`cv_distill_ny5_best.pt`, `sha256: dfc9928950f2...`):**
+  - WSL CUDA 88-ep: **`82 / 88` (`93.18%`) safe wins**, `0` Charlie, `dmg = 24.62`.
+  - Independent Mac CPU 88-ep: **`81 / 88` (`92.05%`) safe wins**, `0` Charlie (`-1` Charlie vs `margin-320.pt`'s `charlie=1`), **`cv_s2_stand_ground_caves 0/4 → 2/4`**, **`cv_s2_depthworm_wave 3/4 → 4/4`**. `--mock-e2e` PASS.
+- **Ancient Guardian V2 (`ag_v2_champion.pt` / `ag_rest_r2_best.pt`, `sha256: e52db4659c27...`):**
+  - Dev `fresh2/val.json` (12 quake+spawner rooms): WSL **`3 / 12` (`25%`) safe wins, `0` Charlie**; Mac **`1 / 12` safe win (seed `1000007`), `66.76%` mean / `68.13%` median depletion, `0` Charlie**.
+  - **Single-Shot Held-Out `sealed/val.json` (`250` unseen quake+spawner rooms, bank `sha256: 313713a1...`):** **`10 / 250` (`4.00%`) unassisted zero-Charlie victories**, **`62.66%` mean / `65.13%` median boss HP depletion (`21.2×` up from `2.96%` / `0` wins)**, `max = 99.98%`, `248/250` (`99.2%`) Charlie-free across `834,575` steps.
+
+#### 3. Compact Cross-Compatible Replay Format & 2.5D/2D Viewer Verification
+- Lossless `.dstreplay` + `.rl.jsonl.zst` compaction: **`38.3×`–`77.3×`** on simulator pairs; **`298.5×`–`315.3×` raw-to-`.dstreplay` / `57.4×`–`60.5×` combined** on live Steam DST `20 MB` traces.
+- Live WSL2 `:8780` dashboard updated and running v3 (`23e8167`) with the 43-actor / 67-gear atlas.
+- Final showcase MP4 suite rendered locally into `.local/newyear/showcase_videos/` (Overworld, Caves, Ancient Guardian V2, and Live Steam DST).
+
+#### 4. Real Live Steam DST Evidence on Windows `BORG-PC` (Client `770015`, `dst_mcp` v0.30.0, Lag Comp OFF)
+- **Honest failure archive:** `newyear-live-trial-01` failed on `dst_observe` missing `{ raw: true }`; `attempt1_http_timeout` (`newyear-live-trial-02`) hit cold CUDA `2.41s > 1.5s` HTTP timeout (`0` steps executed, Wilson died as ghost).
+- **`ag_live_02` (warmed `serve.py`):** Survived full 120s (`150 → 24 HP`, `389` steps, `404` RPCs, `446u` kited, `89` AG `stun_loop` frames, `298.5×` compaction).
+- **`ag_live_03` (`a503047` with zero-cheat item stats + built-in `2409ms` persistent-worker CUDA warmup):** First-try `req_seq=1` success (`serve.py` p50 `23.5ms`), survived full 120s alive at **`58 HP`** (`+34 HP`, `-30%` damage `126 → 88`, `-25%` hits `8 → 6`, `+157%` attack RPCs `23 → 59`, `+20%` stun frames `89 → 107`, `315.3×` compaction).
+- **Pending live re-trial (`4ef792a`):** Lag-Comp-OFF `LeftClick`/`RightClick` `noforce = action.canforce` fix landed and unit-tested; live re-trial queued for next session.
+
+#### 5. Next-Gen Training Realism Roadmap (Operator-Validated from Live Steam DST Trials)
+- **Tier 0–5 Survival Inventory Clutter & Random Slot-Order Domain Randomization:** Curate over-full Tier 0–5 survival pools (tools, partial lights, stale/fresh foods, backup armor, raw mats, Ruins loot, backpack splits) sampled & randomly shuffled across main + overflow slots during AG/Caves/OW training so the policy attends to `weapon_dmg`/`armor_absorb`/`eat_hp` instead of collapsing onto a memorized slot index (`slot 16` shovel OOD observed in `ag_live_03`).
+- **Low-Sanity Shadow Creature Co-Spawns in AG Training:** Train Ancient Guardian fights with realistic low-sanity (`~35` sanity) Terrorbeak/Crawling Horror co-spawns matching real Ruins arrival state.
+- **Larger Multi-Room Escape Geometry & Anti-Corner-Pinning Shaping:** Address corner-locking into chasm/void walls seen in worst fail replays.
+
+#### 6. Verification Summary
+- `cargo test -p dst-viewer`: **`66/66`** + Clippy clean; `npm test`: **`762/762`** (`6` skipped when `DST_GAME_DIR` unset); Python `LiveServeAndEncoderTests`: **`5/5`** (`15/15` suite).
+- All Codex pre-delivery reviews **PASS** (`0` open P0–P2).
+- Clean teardown verified: `0` DST servers/clients/bridge/`serve.py`/Chrome processes; `.local/guardian-fight-checkpoint` preserved untouched; WSL `pueue` idle.
 
 ### December 31 evening restart handoff
 
