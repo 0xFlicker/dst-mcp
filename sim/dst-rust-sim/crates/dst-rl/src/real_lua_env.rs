@@ -129,6 +129,226 @@ pub(crate) fn validate_real_options(options: &PoolOptions) -> Result<(), RlError
     scenarios(options).map(|_| ())
 }
 
+fn hydrate_bank_arena_from(
+    bank: &CombatArenaBank,
+    index: usize,
+    seed: u64,
+) -> Result<LoadedWorld, RlError> {
+    let mut world = bank.hydrate_arena(index, seed)?;
+    let count = bank.arenas[index].obs_cnt as usize;
+    // The bank's light and web records are already in LightWorld and GroundCreep.
+    // Only solid geometry needs bodies. Interactive objects are scenario prefabs.
+    world.entities.truncate(count);
+    Ok(world)
+}
+
+fn load_and_validate_arena_banks(
+    options: &PoolOptions,
+    shard: ShardKind,
+    scenarios: &[Scenario],
+    locked_test_ok: bool,
+) -> Result<
+    (
+        Option<Arc<CombatArenaBank>>,
+        Option<guardian::Bank>,
+        HashMap<Scenario, Vec<usize>>,
+    ),
+    RlError,
+> {
+    let mut arena_indices: HashMap<Scenario, Vec<usize>> = HashMap::new();
+    let is_locked_bank_path = |p: &Path| {
+        p.file_stem()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("test"))
+            || p.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sealed"))
+            })
+    };
+    let bank_path = if let Some(path) = &options.arena_bank_path {
+        let path = Path::new(path);
+        if is_locked_bank_path(path) && !locked_test_ok {
+            return Err(RlError::Pool(
+                "held-out bank cannot be used for training".into(),
+            ));
+        }
+        let path = path
+            .canonicalize()
+            .map_err(|error| RlError::io(path, error))?;
+        if is_locked_bank_path(&path) && !locked_test_ok {
+            return Err(RlError::Pool(
+                "held-out bank cannot be used for training".into(),
+            ));
+        }
+        Some(path)
+    } else {
+        None
+    };
+    let mut guardian = None;
+    let bank = if scenarios.contains(&Scenario::AncientGuardian) {
+        if scenarios.iter().any(|s| *s != Scenario::AncientGuardian) {
+            return Err(RlError::Pool(
+                "ancient_guardian needs its own worldgen arena pool".into(),
+            ));
+        }
+        let path = bank_path.as_deref().ok_or_else(|| {
+            RlError::Pool(
+                "ancient_guardian requires arena_bank_path from map_model.guardian_arenas".into(),
+            )
+        })?;
+        guardian = Some(guardian::Bank::open(path, locked_test_ok)?);
+        None
+    } else if let Some(path) = bank_path {
+        let bank = CombatArenaBank::open(&path)?;
+        let max_split: u32 = if locked_test_ok { 2 } else { 1 };
+        if bank.split > max_split {
+            return Err(RlError::Pool("expected train or validation bank".into()));
+        }
+        for &scenario in scenarios {
+            arena_indices.insert(scenario, Vec::new());
+        }
+        for (i, rec) in bank.arenas.iter().enumerate() {
+            if u32::from(rec.split) > max_split || u32::from(rec.split) != bank.split {
+                return Err(RlError::Pool(format!(
+                    "invalid training split at index {i}"
+                )));
+            }
+            if rec.shard != u8::from(shard == ShardKind::Caves) {
+                continue;
+            }
+            let good_position = |x: f32, z: f32| x.abs() <= 64.0 && z.abs() <= 64.0;
+            let good_circle =
+                |x: f32, z: f32, r: f32| good_position(x, z) && (0.0..=64.0).contains(&r);
+            if rec.size_u != 64.0
+                || rec.grid_res != 1.0
+                || !good_position(rec.origin_x, rec.origin_z)
+                || rec.spawn_cnt == 0
+                || rec.spawn_cnt > 256
+                || rec.obs_cnt > 1024
+                || rec.light_cnt > 1024
+                || rec.web_cnt > 1024
+                || bank.spawns_for(rec).len() != rec.spawn_cnt as usize
+                || bank.obstacles_for(rec).len() != rec.obs_cnt as usize
+                || bank.lights_for(rec).len() != rec.light_cnt as usize
+                || bank.webs_for(rec).len() != rec.web_cnt as usize
+                || !bank
+                    .spawns_for(rec)
+                    .iter()
+                    .all(|s| s.role <= 3 && good_circle(s.x, s.z, s.clearance))
+                || !bank
+                    .obstacles_for(rec)
+                    .iter()
+                    .all(|s| good_circle(s.x, s.z, s.radius))
+                || !bank
+                    .lights_for(rec)
+                    .iter()
+                    .all(|s| good_circle(s.x, s.z, s.radius))
+                || !bank
+                    .webs_for(rec)
+                    .iter()
+                    .all(|s| good_circle(s.x, s.z, s.radius))
+            {
+                return Err(RlError::Pool(format!(
+                    "invalid arena geometry at index {i}"
+                )));
+            }
+            bank.player_spawn(rec)?;
+            for (&scenario, indices) in &mut arena_indices {
+                if scenario.accepts_archetype(rec.archetype) {
+                    indices.push(i);
+                }
+            }
+        }
+        for (&scenario, indices) in &arena_indices {
+            if indices.is_empty() {
+                return Err(RlError::Pool(format!(
+                    "no matching {shard:?} arenas for {scenario:?} in {}",
+                    path.display()
+                )));
+            }
+            if scenario == Scenario::CvS2DropperwebAvoid {
+                let mut has_evade = false;
+                let mut has_forage = false;
+                for &idx in indices {
+                    if !has_evade {
+                        let mut world = hydrate_bank_arena_from(&bank, idx, options.seed)?;
+                        if try_dropperweb_avoid_layout(&mut world, TaskMode::EvadeEscape, 0.0)
+                            .is_some()
+                        {
+                            has_evade = true;
+                        }
+                    }
+                    if !has_forage {
+                        let mut world = hydrate_bank_arena_from(&bank, idx, options.seed)?;
+                        if try_dropperweb_avoid_layout(&mut world, TaskMode::ForageSurvive, 0.0)
+                            .is_some()
+                        {
+                            has_forage = true;
+                        }
+                    }
+                    if has_evade && has_forage {
+                        break;
+                    }
+                }
+                if !(has_evade && has_forage) {
+                    return Err(RlError::Pool(
+                        "no arena in bank satisfies web-free dropperweb avoidance constraints"
+                            .into(),
+                    ));
+                }
+            } else if matches!(
+                scenario,
+                Scenario::CvS2CaveSpiderCorridor | Scenario::CvS2ForageCaves
+            ) {
+                let mut has_clear = false;
+                for &idx in indices {
+                    let mut world = hydrate_bank_arena_from(&bank, idx, options.seed)?;
+                    if relocate_spawn_off_creep(&mut world) {
+                        has_clear = true;
+                        break;
+                    }
+                }
+                if !has_clear {
+                    return Err(RlError::Pool(
+                        "no arena in bank satisfies web-free dropperweb avoidance constraints"
+                            .into(),
+                    ));
+                }
+            }
+        }
+        Some(Arc::new(bank))
+    } else {
+        None
+    };
+    Ok((bank, guardian, arena_indices))
+}
+
+pub(crate) fn validate_arena_bank_options(options: &PoolOptions) -> Result<(), RlError> {
+    let ScenarioSelection {
+        shard,
+        mix,
+        lane_scenarios,
+    } = scenarios(options)?;
+    let selected = lane_scenarios.as_deref().unwrap_or(&mix);
+    let locked_test_ok = if options.allow_locked_test_eval == Some(true) {
+        if options.seed < 1_000_000 {
+            return Err(RlError::Pool(
+                "allow_locked_test_eval requires held-out seeds >= 1_000_000".into(),
+            ));
+        }
+        if options.enable_priv_obs.unwrap_or(false) {
+            return Err(RlError::Pool(
+                "allow_locked_test_eval forbids enable_priv_obs".into(),
+            ));
+        }
+        true
+    } else {
+        false
+    };
+    load_and_validate_arena_banks(options, shard, selected, locked_test_ok).map(|_| ())
+}
+
 /// Validated once per worker, shared by all its sequential Lua VMs.
 pub struct RealLuaAssets {
     options: PoolOptions,
@@ -157,113 +377,24 @@ impl RealLuaAssets {
             options.seed,
             shard,
         )?;
-        let mut arena_indices = HashMap::new();
         let scenarios = lane_scenarios.as_deref().unwrap_or(&mix);
-        let bank_path = if let Some(path) = &options.arena_bank_path {
-            let path = Path::new(path);
-            if path.file_stem().is_some_and(|name| name == "test") {
+        let locked_test_ok = if options.allow_locked_test_eval == Some(true) {
+            if options.seed < 1_000_000 {
                 return Err(RlError::Pool(
-                    "held-out bank cannot be used for training".into(),
+                    "allow_locked_test_eval requires held-out seeds >= 1_000_000".into(),
                 ));
             }
-            let path = path
-                .canonicalize()
-                .map_err(|error| RlError::io(path, error))?;
-            if path.file_stem().is_some_and(|name| name == "test") {
+            if options.enable_priv_obs.unwrap_or(false) {
                 return Err(RlError::Pool(
-                    "held-out bank cannot be used for training".into(),
+                    "allow_locked_test_eval forbids enable_priv_obs".into(),
                 ));
             }
-            Some(path)
+            true
         } else {
-            None
+            false
         };
-        let mut guardian = None;
-        let bank = if scenarios.contains(&Scenario::AncientGuardian) {
-            if scenarios.iter().any(|s| *s != Scenario::AncientGuardian) {
-                return Err(RlError::Pool(
-                    "ancient_guardian needs its own worldgen arena pool".into(),
-                ));
-            }
-            let path = bank_path.as_deref().ok_or_else(|| {
-                RlError::Pool(
-                    "ancient_guardian requires arena_bank_path from map_model.guardian_arenas".into(),
-                )
-            })?;
-            guardian = Some(guardian::Bank::open(path)?);
-            None
-        } else if let Some(path) = bank_path {
-            let bank = CombatArenaBank::open(&path)?;
-            if bank.split > 1 {
-                return Err(RlError::Pool("expected train or validation bank".into()));
-            }
-            for &scenario in lane_scenarios.as_deref().unwrap_or(&mix) {
-                arena_indices.insert(scenario, Vec::new());
-            }
-            for (i, rec) in bank.arenas.iter().enumerate() {
-                if rec.split > 1 || u32::from(rec.split) != bank.split {
-                    return Err(RlError::Pool(format!(
-                        "invalid training split at index {i}"
-                    )));
-                }
-                if rec.shard != u8::from(shard == ShardKind::Caves) {
-                    continue;
-                }
-                let good_position = |x: f32, z: f32| x.abs() <= 64.0 && z.abs() <= 64.0;
-                let good_circle =
-                    |x: f32, z: f32, r: f32| good_position(x, z) && (0.0..=64.0).contains(&r);
-                if rec.size_u != 64.0
-                    || rec.grid_res != 1.0
-                    || !good_position(rec.origin_x, rec.origin_z)
-                    || rec.spawn_cnt == 0
-                    || rec.spawn_cnt > 256
-                    || rec.obs_cnt > 1024
-                    || rec.light_cnt > 1024
-                    || rec.web_cnt > 1024
-                    || bank.spawns_for(rec).len() != rec.spawn_cnt as usize
-                    || bank.obstacles_for(rec).len() != rec.obs_cnt as usize
-                    || bank.lights_for(rec).len() != rec.light_cnt as usize
-                    || bank.webs_for(rec).len() != rec.web_cnt as usize
-                    || !bank
-                        .spawns_for(rec)
-                        .iter()
-                        .all(|s| s.role <= 3 && good_circle(s.x, s.z, s.clearance))
-                    || !bank
-                        .obstacles_for(rec)
-                        .iter()
-                        .all(|s| good_circle(s.x, s.z, s.radius))
-                    || !bank
-                        .lights_for(rec)
-                        .iter()
-                        .all(|s| good_circle(s.x, s.z, s.radius))
-                    || !bank
-                        .webs_for(rec)
-                        .iter()
-                        .all(|s| good_circle(s.x, s.z, s.radius))
-                {
-                    return Err(RlError::Pool(format!(
-                        "invalid arena geometry at index {i}"
-                    )));
-                }
-                bank.player_spawn(rec)?;
-                for (&scenario, indices) in &mut arena_indices {
-                    if scenario.accepts_archetype(rec.archetype) {
-                        indices.push(i);
-                    }
-                }
-            }
-            for (scenario, indices) in &arena_indices {
-                if indices.is_empty() {
-                    return Err(RlError::Pool(format!(
-                        "no matching {shard:?} arenas for {scenario:?} in {}",
-                        path.display()
-                    )));
-                }
-            }
-            Some(Arc::new(bank))
-        } else {
-            None
-        };
+        let (bank, guardian, arena_indices) =
+            load_and_validate_arena_banks(&options, shard, scenarios, locked_test_ok)?;
         Ok(Arc::new(Self {
             options,
             scripts,
@@ -283,12 +414,7 @@ impl RealLuaAssets {
         index: usize,
         seed: u64,
     ) -> Result<LoadedWorld, RlError> {
-        let mut world = bank.hydrate_arena(index, seed)?;
-        let count = bank.arenas[index].obs_cnt as usize;
-        // The bank's light and web records are already in LightWorld and GroundCreep.
-        // Only solid geometry needs bodies. Interactive objects are scenario prefabs.
-        world.entities.truncate(count);
-        Ok(world)
+        hydrate_bank_arena_from(bank, index, seed)
     }
 
     fn select_geometry(
@@ -673,6 +799,62 @@ fn has_web_free_detour(
     has_web_free_detour_in(&world.map, &world.creep, &obs, start, goal, extra_webs, step)
 }
 
+fn find_dropperweb_avoid_layout_for_objectives(
+    world: &LoadedWorld,
+    spawn: Vec3,
+    objectives: &[Vec3],
+) -> Option<AvoidLayout> {
+    for &obj in objectives {
+        let dist = spawn.dist_sq_xz(obj).sqrt();
+        if dist < 12.2 {
+            continue;
+        }
+        let dx = (obj.x - spawn.x) / dist;
+        let dz = (obj.z - spawn.z) / dist;
+        let px = -dz;
+        let pz = dx;
+        for t in [0.5f32, 0.45, 0.55] {
+            for lat in [0.0f32, 1.5, -1.5, 3.0, -3.0] {
+                let web = Vec3::new(
+                    spawn.x + dx * (dist * t) + px * lat,
+                    0.0,
+                    spawn.z + dz * (dist * t) + pz * lat,
+                );
+                if web.dist_sq_xz(spawn) >= 6.0 * 6.0
+                    && web.dist_sq_xz(obj) >= 6.0 * 6.0
+                    && point_clears_world(world, web)
+                    && web_intersects_segment(spawn, obj, web)
+                    && has_web_free_detour(world, spawn, obj, &[web], 1.0)
+                {
+                    return Some(AvoidLayout {
+                        objective: obj,
+                        web,
+                    });
+                }
+            }
+        }
+    }
+    None
+}
+
+fn ring_dropperweb_objectives(world: &LoadedWorld, spawn: Vec3, pref_angle: f32) -> Vec<Vec3> {
+    let mut objectives = Vec::new();
+    for radius in [15.0f32, 13.5, 16.5, 12.5, 18.0] {
+        for i in 0..32 {
+            let theta = pref_angle + i as f32 * std::f32::consts::TAU / 32.0;
+            let p = Vec3::new(
+                spawn.x + radius * theta.cos(),
+                0.0,
+                spawn.z + radius * theta.sin(),
+            );
+            if point_clears_world(world, p) && !world.creep.on_creep(&world.map, p.x, p.z) {
+                objectives.push(p);
+            }
+        }
+    }
+    objectives
+}
+
 fn try_dropperweb_avoid_layout(
     world: &mut LoadedWorld,
     mode: TaskMode,
@@ -708,48 +890,16 @@ fn try_dropperweb_avoid_layout(
         anchors.sort_by(|a, b| a.dist_sq_xz(desired).total_cmp(&b.dist_sq_xz(desired)));
         objectives.extend(anchors);
     }
-    for radius in [15.0f32, 13.5, 16.5, 12.5, 18.0] {
-        for i in 0..32 {
-            let theta = pref_angle + i as f32 * std::f32::consts::TAU / 32.0;
-            let p = Vec3::new(
-                spawn.x + radius * theta.cos(),
-                0.0,
-                spawn.z + radius * theta.sin(),
-            );
-            if point_clears_world(world, p) && !world.creep.on_creep(&world.map, p.x, p.z) {
-                objectives.push(p);
-            }
-        }
+    objectives.extend(ring_dropperweb_objectives(world, spawn, pref_angle));
+    if let Some(layout) = find_dropperweb_avoid_layout_for_objectives(world, spawn, &objectives) {
+        return Some(layout);
     }
-    for obj in objectives {
-        let dist = spawn.dist_sq_xz(obj).sqrt();
-        if dist < 12.2 {
-            continue;
-        }
-        let dx = (obj.x - spawn.x) / dist;
-        let dz = (obj.z - spawn.z) / dist;
-        let px = -dz;
-        let pz = dx;
-        for t in [0.5f32, 0.45, 0.55] {
-            for lat in [0.0f32, 1.5, -1.5, 3.0, -3.0] {
-                let web = Vec3::new(
-                    spawn.x + dx * (dist * t) + px * lat,
-                    0.0,
-                    spawn.z + dz * (dist * t) + pz * lat,
-                );
-                if web.dist_sq_xz(spawn) >= 6.0 * 6.0
-                    && web.dist_sq_xz(obj) >= 6.0 * 6.0
-                    && point_clears_world(world, web)
-                    && web_intersects_segment(spawn, obj, web)
-                    && has_web_free_detour(world, spawn, obj, &[web], 1.0)
-                {
-                    return Some(AvoidLayout {
-                        objective: obj,
-                        web,
-                    });
-                }
-            }
-        }
+    // Canonical bearing fallback matching load_and_validate_arena_banks(..., 0.0): preserves
+    // randomized-bearing diversity on open arenas while guaranteeing that any arena passing
+    // preflight on a narrow opening remains solvable for every episode bearing.
+    if mode != TaskMode::EvadeEscape && base_angle != 0.0 {
+        let canonical = ring_dropperweb_objectives(world, spawn, 1.2);
+        return find_dropperweb_avoid_layout_for_objectives(world, spawn, &canonical);
     }
     None
 }
@@ -1303,7 +1453,7 @@ function score.begin(w, plan, wild)
         owned={}, valuable_owned={}, light_owned={}, fuel_owned={}, listeners={}, spawned={}, dim_flowers={}, fissures={},
         damage=0, kills=0, hurt=0, healed=0, hits=0, charlie_hits=0, forage=0, crafts=0, fuels=0,
         bystander_hits=0, pf_immune=0, pf_waste=0, pf_escape=0,
-        den_child_dmg=0, den_child_count=0, ag_shadow_dmg=0,
+        den_child_dmg=0, den_child_count=0, ag_shadow_dmg=0, ag_shadow_kills=0,
         evade_mode=(plan.evade_mode == true),
         required=0, collected=0,
         pending=pending, charlie_target=0,
@@ -1355,10 +1505,11 @@ function score.mob(state, m, index, is_goal, is_bystander, no_reward, from_den_c
                     add = state.den_child_count > 0 and math.min(frac / state.den_child_count, rem) or 0
                     state.den_child_dmg = state.den_child_dmg + add
                 elseif row.ag_shadow then
-                    -- Co-spawned AG shadows grant bounded combat credit (capped at 0.4 total
-                    -- across the episode) so Wilson clears them cleanly without farming them.
-                    local rem = math.max(0, 0.4 - state.ag_shadow_dmg)
-                    add = math.min(frac * 0.12, rem)
+                    -- Co-spawned AG shadows grant bounded combat credit (4 * 0.25 = +1.0 per
+                    -- full kill, capped at 0.6 raw / +2.4 total across the episode) so Wilson
+                    -- defends himself and clears pursuing shadows without farming them.
+                    local rem = math.max(0, 0.6 - state.ag_shadow_dmg)
+                    add = math.min(frac * 0.25, rem)
                     state.ag_shadow_dmg = state.ag_shadow_dmg + add
                 end
                 state.damage = state.damage + add
@@ -1487,9 +1638,13 @@ function score.listen(s)
     listen("attackedbygrue", function() s.charlie_hits = s.charlie_hits + 1 end)
     listen("killed", function(_, data)
         local row = data and data.victim and s.by_id[data.victim.GUID]
-        if not s.evade_mode and row and row.goal and not row.bystander
-            and not row.no_reward and not row.from_den_child then
-            s.kills = s.kills + 1
+        if not s.evade_mode and row and not row.bystander and not row.no_reward and not row.from_den_child then
+            if row.goal then
+                s.kills = s.kills + 1
+            elseif row.ag_shadow and s.ag_shadow_kills < 2 then
+                s.ag_shadow_kills = s.ag_shadow_kills + 1
+                s.kills = s.kills + 1
+            end
         end
     end)
     listen("itemget", function(_, data)
@@ -2035,6 +2190,9 @@ local function setup(plan)
     local inv = c.inventory
     if not inv.isopen then inv:Open() end
     c.health:SetCurrentHealth(plan.hp)
+    -- Reset sanity through 100% first so warm-reused Wilson clears any prior
+    -- insanity hysteresis (`mode`/IsCrazy()) before applying `plan.sanity`.
+    c.sanity:SetPercent(1)
     c.sanity:SetCurrent(plan.sanity)
     c.hunger:SetCurrent(150)
     if c.temperature then c.temperature:SetTemperature(35) end
@@ -2263,13 +2421,11 @@ local function advance(s, tick, phase, frac, season)
             local w = s.player
             local sanity = w and w:IsValid() and w.components and w.components.sanity
             local health = w and w:IsValid() and w.components and w.components.health
-            if sanity and health and not health:IsDead() and sanity:GetPercent() < 0.50 then
-                local kind
-                if sanity:IsCrazy() then
-                    kind = (sanity:GetPercent() < 0.10 and math.random() < 0.50) and "terrorbeak" or "crawlinghorror"
-                else
-                    kind = (math.random() < 0.35) and "nightmarebeak" or "crawlingnightmare"
-                end
+            -- No nightmare fissures exist in the Ancient Guardian labyrinth room: only standard
+            -- insanity shadows (crawlinghorror / terrorbeak) spawn when sanity:IsCrazy() (<= 15%),
+            -- and killing them natively restores Wilson's sanity (+15 / +33 via shadowcreature.lua).
+            if sanity and health and not health:IsDead() and sanity:IsCrazy() then
+                local kind = (sanity:GetPercent() < 0.10 and math.random() < 0.50) and "terrorbeak" or "crawlinghorror"
                 local px, _, pz = w.Transform:GetWorldPosition()
                 local map = TheWorld and TheWorld.Map
                 local sx, sz = nil, nil
@@ -2298,7 +2454,7 @@ local function advance(s, tick, phase, frac, season)
                     s.ag_next_shadow_tick = tick + 120
                 end
             else
-                -- Re-check in 5s if sanity recovers above 50% (rewards sanity management).
+                -- Re-check in 5s once AG's insanity aura pushes Wilson below 15% (or after recovery).
                 s.ag_next_shadow_tick = tick + 150
             end
         end
@@ -3069,6 +3225,11 @@ impl RealLuaEnv {
     }
 
     fn start_episode(&mut self, seed: u64) -> Result<(), RlError> {
+        if self.assets.options.allow_locked_test_eval == Some(true) && seed < 1_000_000 {
+            return Err(RlError::Pool(
+                "locked test evaluation requires held-out seeds >= 1_000_000".into(),
+            ));
+        }
         let mut rng = DeterministicRng::seed_from_u64(seed);
         self.scenario = if let Some(lanes) = &self.assets.lane_scenarios {
             // Preserve exact RNG stream parity with single-scenario pools (`mix.len() == 1`).
@@ -3480,8 +3641,29 @@ impl RealLuaEnv {
                     .expect("seeded delay ring");
                 // Directive updates arrive immediately from the local client planner.
                 view.player.task = self.task;
-                for ent in &mut view.entities {
+                let mut masks_dirty = false;
+                for (slot, ent) in view.entities.iter_mut().enumerate() {
                     ent.is_designated_target = self.target_guids.contains(&ent.guid);
+                    if !ent.is_designated_target && !ent.is_hostile && !ent.is_aggroed {
+                        if ent.primary_action.as_deref() == Some("ATTACK") {
+                            ent.primary_action = None;
+                            ent.primary_kind = crate::PrimaryActionKind::None;
+                            if slot < view.masks.world_primary_mask.len() {
+                                view.masks.world_primary_mask[slot] = 0;
+                                masks_dirty = true;
+                            }
+                        }
+                        if ent.secondary_action.as_deref() == Some("ATTACK") {
+                            ent.secondary_action = None;
+                            if slot < view.masks.world_secondary_mask.len() {
+                                view.masks.world_secondary_mask[slot] = 0;
+                                masks_dirty = true;
+                            }
+                        }
+                    }
+                }
+                if masks_dirty {
+                    view.masks.recompute_verb_mask();
                 }
                 view
             } else {
@@ -5885,6 +6067,41 @@ mod tests {
             env.view().entities.iter().all(|e| !e.is_designated_target),
             "delayed observation retained stale is_designated_target after EvadeEscape switch"
         );
+        // Encoding MUST succeed (validates world_primary_mask/verb_mask parity after clearing ATTACK).
+        let mut obs = vec![0.0f32; crate::NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![0u32; crate::NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = vec![0u8; crate::NATIVE_V1_FLAT_MASK_DIM];
+        crate::encode_native_v1_into(env.view(), &mut obs, &mut ids, &mut masks)
+            .expect("delayed view masks must remain valid after clearing designated targets");
+
+        // Also test a passive designated beefalo losing designation under obs_delay: both
+        // primary_action and world_primary_mask/verb_mask must clear cleanly without breaking encode.
+        let Some(mut beef_assets) = self::assets(ShardKind::Surface) else {
+            return;
+        };
+        let bcfg = Arc::get_mut(&mut beef_assets).unwrap();
+        bcfg.mix = vec![Scenario::OwS2BeefaloHerdSplit];
+        bcfg.options.seed = 42;
+        bcfg.options.obs_delay_ticks = Some(4);
+        let mut benv = RealLuaEnv::new(beef_assets, 0).unwrap();
+        assert!(
+            benv.view().entities.iter().any(|e| e.prefab == "beefalo" && e.is_designated_target && e.primary_action.as_deref() == Some("ATTACK")),
+            "expected designated passive beefalo with ATTACK before clearing"
+        );
+        benv.target_guids.clear();
+        let (_, bdone) = benv.step(NativeAction::default()).unwrap();
+        assert!(!bdone);
+        for (slot, ent) in benv.view().entities.iter().enumerate() {
+            if ent.prefab == "beefalo" && !ent.is_hostile && !ent.is_aggroed {
+                assert_ne!(ent.primary_action.as_deref(), Some("ATTACK"));
+                assert_eq!(
+                    benv.view().masks.world_primary_mask[slot], 0,
+                    "world_primary_mask must clear when delayed passive ATTACK is removed"
+                );
+            }
+        }
+        crate::encode_native_v1_into(benv.view(), &mut obs, &mut ids, &mut masks)
+            .expect("delayed passive beefalo view must pass validate_native_masks after clearing ATTACK");
     }
 
     #[test]
@@ -6858,6 +7075,73 @@ mod tests {
             try_dropperweb_avoid_layout(&mut narrow, TaskMode::EvadeEscape, 0.0).is_none(),
             "corridor narrower than web diameter must reject unsolvable avoidance layout"
         );
+
+        // Constrained lollipop arena: passable disk r <= 12.1 (all < 12.2 min objective dist)
+        // plus a 2-cell-tall horizontal spoke (z in [-1, 1], x in [11, 16]) aligned with the
+        // canonical ring ray i=26 (theta ≈ 0.022 rad). Preflight at base_angle=0.0 succeeds
+        // (web at t=0.45 detoured inside the disk), while a half-spoke rotated ring misses the
+        // spoke at every radius — proving arbitrary ForageSurvive bearings stay solvable via
+        // the canonical bearing fallback.
+        let mut pocket_map = WorldMap::new(SIDE, SIDE, world_tiles::BRICK);
+        let mut pocket_grid = [0u64; 64];
+        for row_idx in 0..64usize {
+            let wz = -32.0 + row_idx as f32 + 0.5;
+            for col_idx in 0..64usize {
+                let wx = -32.0 + col_idx as f32 + 0.5;
+                let in_disk = wx.hypot(wz) <= 12.1;
+                let in_narrow_spoke = (31..=32).contains(&row_idx) && (11.0..=16.0).contains(&wx);
+                if in_disk || in_narrow_spoke {
+                    pocket_grid[row_idx] |= 1u64 << col_idx;
+                }
+            }
+        }
+        pocket_map.subtile_override = Some(SubtileArenaMask {
+            origin_x: -32.0,
+            origin_z: -32.0,
+            grid_res: 1.0,
+            dim: 64,
+            passable_grid: pocket_grid,
+            road_grid: [0; 64],
+            web_grid: [0; 64],
+        });
+        let pocket_template = LoadedWorld::from_parts(
+            ShardKind::Caves,
+            pocket_map,
+            RoadManager::new(),
+            TopologyGraph::new(),
+            GroundCreep::new(SIDE, SIDE),
+            Vec3::ZERO,
+            Vec::new(),
+        );
+        let mut w0 = pocket_template.clone();
+        assert!(
+            try_dropperweb_avoid_layout(&mut w0, TaskMode::ForageSurvive, 0.0).is_some(),
+            "constrained pocket arena must satisfy preflight at base_angle=0.0"
+        );
+        // Half-spoke shift misses the narrow pocket on the rotated ring alone, proving the test
+        // exercises the canonical bearing fallback.
+        let half_spoke = std::f32::consts::TAU / 64.0;
+        let rotated_only = ring_dropperweb_objectives(&pocket_template, Vec3::ZERO, half_spoke + 1.2);
+        assert!(
+            find_dropperweb_avoid_layout_for_objectives(
+                &pocket_template,
+                Vec3::ZERO,
+                &rotated_only
+            )
+            .is_none(),
+            "expected half-spoke rotated ring alone to miss the narrow pocket"
+        );
+        for &angle in &[half_spoke, 0.17f32, 1.03, 2.71, 4.95] {
+            let mut wa = pocket_template.clone();
+            let layout = try_dropperweb_avoid_layout(&mut wa, TaskMode::ForageSurvive, angle)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "constrained pocket arena passing preflight at 0.0 must also succeed for ForageSurvive base_angle={angle}"
+                    )
+                });
+            assert!(web_intersects_segment(wa.spawn_pos, layout.objective, layout.web));
+            assert!(has_web_free_detour(&wa, wa.spawn_pos, layout.objective, &[layout.web], 1.0));
+        }
 
         // F-018 continuous-edge regression: overlapping radius-5 creep circles at (0.25, ±4.999)
         // completely seal x=0.25 in a -9 <= z < 9 strip even though x=0, 0.5, 1 at z=0 are outside.
@@ -9322,8 +9606,8 @@ mod tests {
         assert!(saw_overflow_items, "AG T5 backpack episodes must place items in overflow slots");
         assert!(saw_shuffled_gaps, "Fisher-Yates slot shuffling must leave random slot positions");
 
-        // Verify low-sanity AG spawns a shadow when sanity < 50% (advancing past 540 ticks
-        // with the Guardian paused so standing-still Wilson stays alive to see the spawn).
+        // Verify low-sanity (insane <= 15%) AG spawns a standard insanity shadow (crawlinghorror /
+        // terrorbeak, NEVER fissure crawlingnightmare/nightmarebeak) and killing it restores sanity.
         env.reset(low_sanity_seed).unwrap();
         env.sim
             .host()
@@ -9331,6 +9615,7 @@ mod tests {
             .load(
                 r#"
                 local s = ...
+                s.player.components.sanity:SetPercent(0.10)
                 for _, row in ipairs(s.mobs) do
                     if row.ent and row.ent:IsValid() then row.ent:StopBrain() end
                 end
@@ -9338,24 +9623,46 @@ mod tests {
             )
             .call::<()>(&env.state)
             .unwrap();
-        let mut saw_shadow = false;
+        let mut spawned_prefab: Option<String> = None;
         for _ in 0..320 {
             if env.step(NativeAction::default()).unwrap().1 {
                 break;
             }
-            let has_sh: bool = env
+            let sh_prefab: Option<String> = env
                 .sim
                 .host()
                 .lua()
-                .load("return ... and (...).ag_active_shadow ~= nil")
+                .load("local s = ...; return s.ag_active_shadow and s.ag_active_shadow.prefab or nil")
                 .call(&env.state)
                 .unwrap();
-            if has_sh {
-                saw_shadow = true;
+            if sh_prefab.is_some() {
+                spawned_prefab = sh_prefab;
                 break;
             }
         }
-        assert!(saw_shadow, "low-sanity AG arrival should co-spawn a Ruins shadow");
+        assert!(
+            matches!(spawned_prefab.as_deref(), Some("crawlinghorror" | "terrorbeak")),
+            "insane AG arrival must spawn standard insanity shadow (crawlinghorror/terrorbeak), got {spawned_prefab:?}"
+        );
+        let (san_before, san_after): (f32, f32) = env
+            .sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local before = s.player.components.sanity.current
+                s.ag_active_shadow.components.combat:GetAttacked(s.player, 1000)
+                local after = s.player.components.sanity.current
+                return before, after
+            "#,
+            )
+            .call(&env.state)
+            .unwrap();
+        assert!(
+            san_after > san_before + 10.0,
+            "killing AG insanity shadow must restore sanity natively (before={san_before}, after={san_after})"
+        );
 
         // Verify high-sanity AG arrival (>= 50%) suppresses Ruins shadow spawns.
         env.reset(high_sanity_seed).unwrap();
@@ -9422,5 +9729,382 @@ mod tests {
         }
         let pen = reward.corner_pin_cost(&outcome, &view, cfg);
         assert!(pen > 0.0, "expected corner pin penalty for walls at 1.5-3.0 world units, got {pen}");
+    }
+
+    fn write_synthetic_locked_test_dstca001(tag: &str) -> std::path::PathBuf {
+        let mut buf = Vec::new();
+        // 64B header: version=1, split=2 (Test), 1 arena, 1 obstacle, 1 light, 1 web, 1 spawn.
+        buf.extend_from_slice(b"DSTCA001");
+        for v in [1u32, 2, 1, 1, 1, 1, 1, 1600, 16, 16, 16, 16] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        buf.extend_from_slice(&[0u8; 8]);
+        assert_eq!(buf.len(), 64);
+
+        // 1600B ArenaRecord: split=2 (Test), shard=0 (Surface), source=2 (proc), archetype=0 (open).
+        buf.extend_from_slice(&9001u32.to_le_bytes());
+        buf.extend_from_slice(&[2u8, 0, 2, 0]);
+        for f in [64.0f32, 1.0, -32.0, -32.0, 1.0] {
+            buf.extend_from_slice(&f.to_le_bytes());
+        }
+        buf.extend_from_slice(&70001u32.to_le_bytes());
+        for v in [0u32, 1, 0, 1, 0, 1, 0, 1] {
+            buf.extend_from_slice(&v.to_le_bytes());
+        }
+        for _ in 0..64 {
+            buf.extend_from_slice(&u64::MAX.to_le_bytes()); // passable_grid
+        }
+        for _ in 0..64 {
+            buf.extend_from_slice(&0u64.to_le_bytes()); // road_grid
+        }
+        for _ in 0..64 {
+            buf.extend_from_slice(&0u64.to_le_bytes()); // web_grid
+        }
+        // 1 Obstacle, 1 Light, 1 Web, 1 Spawn (16B each).
+        for &(a, b, c, k, fl) in &[
+            (10.0f32, 10.0f32, 1.0f32, 2u8, 2u8),
+            (-8.0, 0.0, 4.0, 4, 1),
+            (14.0, -14.0, 4.0, 0, 1),
+            (0.0, 0.0, 4.0, 0, 1),
+        ] {
+            buf.extend_from_slice(&a.to_le_bytes());
+            buf.extend_from_slice(&b.to_le_bytes());
+            buf.extend_from_slice(&c.to_le_bytes());
+            buf.push(k);
+            buf.push(fl);
+            buf.extend_from_slice(&0u16.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "dst-rl-synth-split2-{}-{tag}.bin",
+            std::process::id()
+        ));
+        std::fs::write(&path, &buf).expect("write synthetic split-2 DSTCA001 fixture");
+        path
+    }
+
+    #[test]
+    fn locked_test_bank_requires_triple_eval_gate() {
+        let Some(base) = assets(ShardKind::Surface) else {
+            return;
+        };
+        let path = write_synthetic_locked_test_dstca001("triple-gate");
+        let bank_str = path.to_string_lossy().into_owned();
+        let make_opts = |allow: Option<bool>, seed: u64, priv_obs: Option<bool>| PoolOptions {
+            real_lua: true,
+            num_envs: 1,
+            seed,
+            shard: Some("overworld".into()),
+            scenario_mix: Some(vec!["ow_s1_spider_zero_hit".into()]),
+            arena_bank_path: Some(bank_str.clone()),
+            enable_priv_obs: priv_obs,
+            allow_locked_test_eval: allow,
+            ..Default::default()
+        };
+
+        // 1. Default (None) and Some(false) must reject split-2 bank even with eval seed.
+        assert!(RealLuaAssets::new(make_opts(None, 1_500_000, None), base.scripts.clone()).is_err());
+        assert!(
+            RealLuaAssets::new(make_opts(Some(false), 1_500_000, None), base.scripts.clone())
+                .is_err()
+        );
+        // 2. Training seed (< 1_000_000) must be rejected even with allow_locked_test_eval=true.
+        assert!(
+            RealLuaAssets::new(make_opts(Some(true), 42, None), base.scripts.clone()).is_err()
+        );
+        // 3. Privileged training obs must be rejected even with allow_locked_test_eval=true.
+        assert!(
+            RealLuaAssets::new(
+                make_opts(Some(true), 1_500_000, Some(true)),
+                base.scripts.clone()
+            )
+            .is_err()
+        );
+        // 4. All three gates satisfied -> accepted, and warm reset still rejects training seeds.
+        let ok_assets = RealLuaAssets::new(
+            make_opts(Some(true), 1_500_000, Some(false)),
+            base.scripts.clone(),
+        )
+        .expect("triple-gated locked test bank must load");
+        let mut env = RealLuaEnv::new(ok_assets, 0).expect("env creation on synthetic locked bank");
+        assert!(env.reset(Some(42)).is_err(), "reset must reject seed < 1_000_000");
+        assert!(
+            env.reset(Some(1_500_001)).is_ok(),
+            "reset must accept held-out seed >= 1_000_000"
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn warm_reset_clears_sanity_insanity_hysteresis() {
+        let Some(mut base) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut base).unwrap().mix = vec![Scenario::AncientGuardian];
+        // Find a deterministic seed whose sampled arrival sanity lies inside Wilson's
+        // DST sanity hysteresis band (30.0..=39.9: sane if entered from above, crazy if from below).
+        let hysteresis_seed = (1_500_000u64..1_505_000)
+            .find(|&s| {
+                let mut rng = DeterministicRng::seed_from_u64(s);
+                let _ = pick(&mut rng, 1);
+                let plan = EpisodePlan::sample(Scenario::AncientGuardian, ShardKind::Caves, &mut rng);
+                plan.sanity > 30.0 && plan.sanity < 40.0
+            })
+            .expect("expected a Guardian seed inside Wilson's sanity hysteresis band");
+
+        let mut env_from_insane = RealLuaEnv::new(base.clone(), 0).unwrap();
+        let mut env_from_sane = RealLuaEnv::new(base, 0).unwrap();
+
+        // Force lane A deep into insanity (IsCrazy() == true), keep lane B fully sane.
+        env_from_insane
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; s.player.components.sanity:SetCurrent(5); assert(s.player.components.sanity:IsCrazy())")
+            .call::<()>(&env_from_insane.state)
+            .unwrap();
+        env_from_sane
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; s.player.components.sanity:SetPercent(1); assert(not s.player.components.sanity:IsCrazy())")
+            .call::<()>(&env_from_sane.state)
+            .unwrap();
+
+        env_from_insane.reset(Some(hysteresis_seed)).unwrap();
+        env_from_sane.reset(Some(hysteresis_seed)).unwrap();
+
+        let crazy_a: bool = env_from_insane
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return s.player.components.sanity:IsCrazy()")
+            .call(&env_from_insane.state)
+            .unwrap();
+        let crazy_b: bool = env_from_sane
+            .sim
+            .host()
+            .lua()
+            .load("local s = ...; return s.player.components.sanity:IsCrazy()")
+            .call(&env_from_sane.state)
+            .unwrap();
+        assert!(!crazy_a, "warm reset from insane state must clear insanity hysteresis");
+        assert_eq!(crazy_a, crazy_b, "warm reset insanity state must not depend on previous episode");
+    }
+
+    #[test]
+    fn passive_bystanders_have_no_attack_mask_matching_live_host() {
+        let Some(mut base) = assets(ShardKind::Surface) else {
+            return;
+        };
+        Arc::get_mut(&mut base).unwrap().mix = vec![Scenario::OwS2BeefaloHerdSplit];
+        let mut env = RealLuaEnv::new(base, 0).unwrap();
+        env.reset(Some(42)).unwrap();
+        let view = env.view();
+        let mut obs = vec![0.0f32; crate::NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![0u32; crate::NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = vec![0u8; crate::NATIVE_V1_FLAT_MASK_DIM];
+        crate::encode_native_v1_into(view, &mut obs, &mut ids, &mut masks).unwrap();
+
+        let mut saw_designated = false;
+        let mut saw_passive_bystander = false;
+        for (slot, ent) in view.entities.iter().enumerate() {
+            if ent.prefab != "beefalo" {
+                continue;
+            }
+            let mask_bit = masks[crate::NATIVE_V1_MASK_WORLD_PRIMARY_OFFSET + slot];
+            if ent.is_designated_target {
+                saw_designated = true;
+                assert_eq!(ent.primary_action.as_deref(), Some("ATTACK"));
+                assert_eq!(mask_bit, 1, "designated target beefalo must allow WORLD_PRIMARY ATTACK");
+            } else if !ent.is_hostile && !ent.is_aggroed {
+                saw_passive_bystander = true;
+                assert_ne!(
+                    ent.primary_action.as_deref(),
+                    Some("ATTACK"),
+                    "passive undesignated beefalo herdmate must not expose ATTACK"
+                );
+                assert_eq!(
+                    mask_bit, 0,
+                    "passive undesignated beefalo herdmate must have WORLD_PRIMARY mask disabled"
+                );
+            }
+        }
+        assert!(saw_designated, "expected designated target beefalo in OwS2BeefaloHerdSplit");
+        assert!(saw_passive_bystander, "expected passive bystander beefalo in OwS2BeefaloHerdSplit");
+    }
+
+    #[test]
+    fn sealed_guardian_bank_requires_locked_test_eval() {
+        let Some(base) = assets(ShardKind::Caves) else {
+            return;
+        };
+        let room = base
+            .guardian
+            .as_ref()
+            .expect("caves fixture has guardian bank")
+            .choose(&mut DeterministicRng::seed_from_u64(1));
+        let room_val = serde_json::to_value(room).unwrap();
+
+        let dir = std::env::temp_dir().join(format!("dst-rl-sealed-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sealed_dir = dir.join("sealed");
+        std::fs::create_dir_all(&sealed_dir).unwrap();
+
+        let sealed_val = sealed_dir.join("val.json");
+        std::fs::write(
+            &sealed_val,
+            serde_json::json!({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "val",
+                "rooms": [room_val.clone()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let test_split = dir.join("rooms_split_test.json");
+        std::fs::write(
+            &test_split,
+            serde_json::json!({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "test",
+                "rooms": [room_val.clone()]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let sealed_flag = dir.join("rooms_flag.json");
+        std::fs::write(
+            &sealed_flag,
+            serde_json::json!({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "val",
+                "sealed": true,
+                "rooms": [room_val]
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        for p in [&sealed_val, &test_split, &sealed_flag] {
+            assert!(
+                guardian::Bank::open(p, false).is_err(),
+                "locked/sealed Guardian bank {} must fail without allow_locked_test_eval",
+                p.display()
+            );
+            assert!(
+                guardian::Bank::open(p, true).is_ok(),
+                "locked/sealed Guardian bank {} must load when allow_locked_test_eval=true",
+                p.display()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn guardian_priv_obs_excludes_shadow_damage() {
+        let Some(mut base) = assets(ShardKind::Caves) else {
+            return;
+        };
+        Arc::get_mut(&mut base).unwrap().mix = vec![Scenario::AncientGuardian];
+        let mut opts = base.options.clone();
+        opts.enable_priv_obs = Some(true);
+        Arc::get_mut(&mut base).unwrap().options = opts;
+        let mut env = RealLuaEnv::new(base, 0).unwrap();
+        env.reset(Some(1_500_062)).unwrap();
+
+        // Spawn an insanity crawlinghorror (goal = false) and damage ONLY the shadow while
+        // keeping the Ancient Guardian untouched at 100% HP.
+        env.sim
+            .host()
+            .lua()
+            .load(
+                r#"
+                local s = ...
+                local sh = SpawnPrefab("crawlinghorror")
+                local px, _, pz = s.player.Transform:GetWorldPosition()
+                sh.Transform:SetPosition(px + 2, 0, pz)
+                sh.components.health:DoDelta(-100)
+                s.mobs[#s.mobs + 1] = {
+                    ent = sh,
+                    prefab = "crawlinghorror",
+                    maxhp = sh.components.health.maxhealth,
+                    goal = false,
+                    bystander = false,
+                    dead = false,
+                    is_ag_shadow = true,
+                }
+                "#,
+            )
+            .call::<()>(&env.state)
+            .unwrap();
+
+        let mut obs = vec![0.0f32; crate::NATIVE_V1_FLAT_OBS_DIM];
+        let mut ids = vec![0u32; crate::NATIVE_V1_FLAT_ID_DIM];
+        let mut masks = vec![0u8; crate::NATIVE_V1_FLAT_MASK_DIM];
+        let mut priv_buf = vec![0.0f32; crate::priv_obs::PRIV_DIM];
+        env.encode(&mut obs, &mut ids, &mut masks, Some(&mut priv_buf))
+            .unwrap();
+        // Index 11 is PrivGlobal.hostile_hp_frac; must stay 1.0 (0% Guardian depletion).
+        assert!(
+            (priv_buf[11] - 1.0).abs() < 1e-5,
+            "shadow damage must not reduce Guardian goal HP fraction (got {})",
+            priv_buf[11]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn mp_pool_validates_locked_seeds_before_dispatch_and_recovers() {
+        let scripts_zip = match std::env::var("DST_SCRIPTS_ZIP") {
+            Ok(p) if Path::new(&p).is_file() => p,
+            _ => {
+                let fallback = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../../../.local/scripts.zip");
+                if fallback.is_file() {
+                    fallback.to_string_lossy().into_owned()
+                } else {
+                    eprintln!("skipping mp_pool locked seed test: DST_SCRIPTS_ZIP / .local/scripts.zip absent");
+                    return;
+                }
+            }
+        };
+        let path = write_synthetic_locked_test_dstca001("mp-pool-seed");
+        let opts = PoolOptions {
+            real_lua: true,
+            num_envs: 1,
+            num_workers: Some(1),
+            seed: 1_500_000,
+            shard: Some("overworld".into()),
+            scenario_mix: Some(vec!["ow_s1_spider_zero_hit".into()]),
+            scripts_zip: Some(scripts_zip),
+            arena_bank_path: Some(path.to_string_lossy().into_owned()),
+            enable_priv_obs: Some(false),
+            allow_locked_test_eval: Some(true),
+            ..Default::default()
+        };
+        let mut pool = match crate::MpSimPool::new(opts) {
+            Ok(p) => p,
+            Err(RlError::Pool(msg)) if msg.contains("dst-rl-worker") => {
+                let _ = std::fs::remove_file(&path);
+                eprintln!("skipping mp_pool locked seed test: dst-rl-worker binary not built");
+                return;
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&path);
+                panic!("unexpected MpSimPool::new error: {e}");
+            }
+        };
+        assert!(
+            pool.reset(None, Some(&[42])).is_err(),
+            "coordinator must reject training seed 42 on locked test pool"
+        );
+        assert!(
+            pool.reset(None, Some(&[1_500_001])).is_ok(),
+            "pool must stay alive and accept subsequent valid held-out seed 1_500_001"
+        );
+        drop(pool);
+        let _ = std::fs::remove_file(&path);
     }
 }

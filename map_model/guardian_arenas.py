@@ -99,15 +99,18 @@ def extract_room(save: Path) -> dict:
             "node_ids": lookup[local].tolist(), "nodes": [nodes[int(i) - 1] for i in used]}
 
 
-def _write_splits(train: Sequence[dict], val: Sequence[dict], out: Path) -> None:
+def _write_splits(train: Sequence[dict], val: Sequence[dict], out: Path, *, sealed: bool | None = None) -> None:
     rooms = [*train, *val]
     if len({r["id"] for r in rooms}) != len(rooms):
         raise ValueError("Duplicate source save")
     if len({json.dumps([r["tiles"], r["objects"]]) for r in rooms}) != len(rooms):
         raise ValueError("Duplicate Guardian room geometry")
+    seal_val = any(p.lower() == "sealed" for p in out.expanduser().resolve().parts) if sealed is None else bool(sealed)
     for split, rows in (("train", train), ("val", val)):
         if rows:
             payload = {"schema": SCHEMA, "split": split, "rooms": rows}
+            if seal_val and split != "train":
+                payload["sealed"] = True
             path = out / f"{split}.json"
             with path.open("x", encoding="utf-8") as f:
                 json.dump(payload, f, allow_nan=False, separators=(",", ":"))
@@ -115,12 +118,12 @@ def _write_splits(train: Sequence[dict], val: Sequence[dict], out: Path) -> None
             print(f"{split}: {len(rows)} rooms, sha256 {hashlib.sha256(path.read_bytes()).hexdigest()}")
 
 
-def write_banks(rooms: Sequence[dict], out: Path, validation_count: int) -> None:
+def write_banks(rooms: Sequence[dict], out: Path, validation_count: int, *, sealed: bool | None = None) -> None:
     """Stable split by source digest, independent of worker completion order."""
     if not 0 <= validation_count < len(rooms):
         raise ValueError("The split must leave at least one training room")
     ordered = sorted(rooms, key=lambda r: r["id"])
-    _write_splits(ordered[validation_count:], ordered[:validation_count], out)
+    _write_splits(ordered[validation_count:], ordered[:validation_count], out, sealed=sealed)
 
 
 def _archive_room(path: Path) -> dict | str:
@@ -130,7 +133,7 @@ def _archive_room(path: Path) -> dict | str:
         return str(exc)
 
 
-def import_dataset(dataset: Path, out: Path, workers: int) -> None:
+def import_dataset(dataset: Path, out: Path, workers: int, *, sealed: bool | None = None) -> None:
     """Use the v3 split assignments. Only train and val raw saves are opened."""
     manifest = json.loads((dataset / "splits.json").read_bytes())
     if manifest["format_version"] != 3 or manifest["taxonomy_hash"] != TAXONOMY_HASH_V3:
@@ -165,7 +168,7 @@ def import_dataset(dataset: Path, out: Path, workers: int) -> None:
         print("Skipped", dict(Counter(r["reason"] for r in skips)))
     if not all(banks.values()):
         raise ValueError("Both splits need usable rooms")
-    _write_splits(banks["train"], banks["val"], out)
+    _write_splits(banks["train"], banks["val"], out, sealed=sealed)
 
 
 def generate_rooms(out: Path, count: int, workers: int) -> list[dict]:
@@ -198,6 +201,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     source.add_argument("--dataset", type=Path, help="V3 dataset with retained raw_gz saves and splits")
     parser.add_argument("--val", type=int, default=0, help="Number of rooms reserved for validation")
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--sealed", action="store_true", help="Mark written validation bank sealed=true in JSON")
     parser.add_argument("--out-dir", type=Path, required=True, help="New private directory for bank files")
     args = parser.parse_args(argv)
     if args.workers < 1 or args.val < 0 or (args.train is not None and args.train < 1):
@@ -207,14 +211,15 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.dataset and args.val:
         parser.error("The retained dataset already defines its own validation split")
     args.out_dir.mkdir(mode=0o700, parents=True)
+    sealed_opt = True if args.sealed else None
     if args.dataset:
-        import_dataset(args.dataset, args.out_dir, args.workers)
+        import_dataset(args.dataset, args.out_dir, args.workers, sealed=sealed_opt)
         return
     if args.save:
         rooms = [extract_room(path) for path in args.save]
     else:
         rooms = generate_rooms(args.out_dir, args.train + args.val, args.workers)
-    write_banks(rooms, args.out_dir, args.val)
+    write_banks(rooms, args.out_dir, args.val, sealed=sealed_opt)
 
 
 if __name__ == "__main__":

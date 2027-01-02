@@ -186,19 +186,76 @@ def scenarios_for_shard(shard: str) -> tuple[ScenarioSpec, ...]:
     return tuple(s for s in SCENARIOS if shard in ("all", s.shard))
 
 
-def check_guardian_bank(path: Path, split: str) -> None:
+def is_locked_bank_path(path: Path) -> bool:
+    """Return True if a bank path points at a held-out test or sealed directory (case-insensitive)."""
+    for candidate in (path, path.resolve()):
+        if candidate.stem.lower() == "test" or any(p.lower() == "sealed" for p in candidate.parts):
+            return True
+    return False
+
+
+def is_resolved_sealed_path(path: Path) -> bool:
+    """Return True only when the symlink-resolved target resides under a 'sealed' directory (case-insensitive)."""
+    try:
+        return any(p.lower() == "sealed" for p in path.expanduser().resolve().parts)
+    except OSError:
+        return False
+
+
+def is_verified_locked_test_bank_bytes(data: bytes, *, resolved_sealed: bool = False) -> bool:
+    """Verify from raw artifact bytes whether a bank is a locked test or sealed evaluation bank."""
+    if len(data) >= 16 and data[:8] == b"DSTCA001":
+        version = int.from_bytes(data[8:12], "little")
+        split = int.from_bytes(data[12:16], "little")
+        return version == 1 and (split == 2 or (split == 1 and resolved_sealed))
+    try:
+        parsed = json.loads(data)
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(parsed, dict) or parsed.get("schema") != "dst_guardian_rooms_v2":
+        return False
+    json_split = parsed.get("split")
+    if json_split == "train":
+        return False
+    return (
+        json_split == "test"
+        or (json_split == "val" and (parsed.get("sealed") is True or resolved_sealed))
+    )
+
+
+def is_verified_locked_test_bank(pool_options: Mapping[str, Any] | None, real_lua: bool) -> bool:
+    """Verify that evaluation actually targets a real locked test bank, not merely a flag."""
+    if not real_lua or not isinstance(pool_options, Mapping) or not pool_options.get("allow_locked_test_eval"):
+        return False
+    raw_path = pool_options.get("arena_bank_path")
+    if not raw_path:
+        return False
+    path = Path(raw_path).expanduser()
+    if not path.is_file():
+        return False
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return False
+    return is_verified_locked_test_bank_bytes(data, resolved_sealed=is_resolved_sealed_path(path))
+
+
+def check_guardian_bank(path: Path, split: str, *, allow_locked_test: bool = False) -> None:
     """Keep the dedicated worldgen training and validation pools separate."""
     path = path.expanduser()
-    if path.stem == "test" or path.resolve().stem == "test":
-        raise ValueError("locked test bank cannot be used for Guardian trials")
+    if not allow_locked_test and is_locked_bank_path(path):
+        raise ValueError("locked test or sealed bank cannot be used for Guardian training/validation")
     try:
         bank = json.loads(path.read_bytes())
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
         raise ValueError(f"expected a map_model.guardian_arenas JSON bank at {path}") from exc
+    allowed_splits = ("val", "test") if (allow_locked_test and split == "val") else (split,)
     if (not isinstance(bank, dict) or bank.get("schema") != "dst_guardian_rooms_v2"
-            or bank.get("split") != split or not isinstance(bank.get("rooms"), list)
+            or bank.get("split") not in allowed_splits
+            or (not allow_locked_test and bank.get("sealed") is True)
+            or not isinstance(bank.get("rooms"), list)
             or not bank["rooms"]):
-        raise ValueError(f"expected a nonempty Guardian {split} bank at {path}")
+        raise ValueError(f"expected a nonempty unsealed Guardian {split} bank at {path}")
 
 
 def _resolve_pool_spec(scenario: int | ScenarioSpec, real_lua: bool,
@@ -330,6 +387,7 @@ def _bind(lib: ct.CDLL) -> None:
     optional = {
         "dst_pool_create_with_config": ([ct.c_char_p], handle),
         "dst_pool_create_real_lua": (create_args, handle),
+        "dst_validate_arena_bank": ([ct.c_char_p, ct.c_char_p, ct.c_size_t], ct.c_int32),
         "dst_pool_priv_spec": ([ct.POINTER(DstPoolPrivSpec)], ct.c_int32),
         "dst_pool_outcomes_ptr": ([handle], ct.c_void_p),
         "dst_pool_step_damage_ptr": ([handle], floats),
@@ -370,6 +428,28 @@ def _constructor_json(config: PoolConfig) -> bytes:
     cfg = dict(config.options or {}, num_envs=config.num_envs,
                scenario=config.spec.scenario_id, seed=config.seed, real_lua=config.real_lua)
     return json.dumps(cfg, allow_nan=False).encode()
+
+
+def validate_arena_bank_native(config: PoolConfig, lib_path: str | Path | None = None) -> None:
+    """Validate an arena bank against native Rust rules (including dropperweb layout feasibility)."""
+    if not (config.real_lua and config.options and config.options.get("arena_bank_path")):
+        return
+    lib = ct.CDLL(str(library_path(lib_path)))
+    _bind(lib)
+    fn = getattr(lib, "dst_validate_arena_bank", None)
+    if fn is None:
+        raise RuntimeError(
+            "real_lua arena_bank_path validation requires dst_validate_arena_bank in libdst_rl; "
+            "rebuild sim/dst-rust-sim release library (`cargo build --release -p dst-rl`)"
+        )
+    payload = _constructor_json(config)
+    if len(payload) > MAX_CONSTRUCTOR_JSON_BYTES:
+        raise ValueError(f"pool constructor JSON exceeds {MAX_CONSTRUCTOR_JSON_BYTES} bytes")
+    err_buf = ct.create_string_buffer(1024)
+    rc = fn(payload, err_buf, len(err_buf))
+    if rc != 0:
+        detail = err_buf.value.decode("utf-8", errors="replace").strip() or "native arena bank validation failed"
+        raise ValueError(detail)
 
 
 def _create(lib: ct.CDLL, config: PoolConfig) -> int:
@@ -575,6 +655,10 @@ class DstNativePool(_NonCopyable):
     @property
     def scenarios(self) -> tuple[ScenarioSpec, ...]:
         return self._lane_scenarios
+
+    @property
+    def allow_locked_test_eval(self) -> bool:
+        return bool(self._config.real_lua and (self._config.options or {}).get("allow_locked_test_eval"))
 
     @property
     def supports_masked_step(self) -> bool:
@@ -936,6 +1020,18 @@ class MultiScenarioPool(_NonCopyable):
                         np.shares_memory(array, out) for out in outputs if out is not None):
                     raise ValueError(f"{name} overlaps a component pool output buffer")
 
+    def _validate_locked_seeds(self, seeds: np.ndarray | None, mask: np.ndarray | None = None) -> None:
+        if seeds is None:
+            return
+        for pool, sl in zip(self.pools, self.slices):
+            if not getattr(pool, "allow_locked_test_eval", False):
+                continue
+            pool_seeds = seeds[sl]
+            if mask is not None:
+                pool_seeds = pool_seeds[mask[sl] != 0]
+            if pool_seeds.size and (pool_seeds < 1_000_000).any():
+                raise ValueError("locked test evaluation requires held-out seeds >= 1_000_000")
+
     def reset(self, env_mask=None, seeds=None):
         self._check_inputs(env_mask=env_mask, seeds=seeds)
         if env_mask is not None:
@@ -944,6 +1040,7 @@ class MultiScenarioPool(_NonCopyable):
             seeds = _buffer("seeds", seeds, (self.num_envs,), np.uint64)
         if env_mask is not None and (env_mask > 1).any():
             raise ValueError("env_mask must be binary (0 or 1)")
+        self._validate_locked_seeds(seeds, env_mask)
         if len(self.pools) == 1:
             return self.pools[0].reset(env_mask, seeds, copy=True)
         parts = [p.reset(None if env_mask is None else env_mask[s], None if seeds is None else seeds[s],
@@ -962,6 +1059,7 @@ class MultiScenarioPool(_NonCopyable):
                 raise ValueError("active_mask must be binary (0 or 1)")
         if next_seeds is not None:
             next_seeds = _buffer("next_seeds", next_seeds, (self.num_envs,), np.uint64)
+        self._validate_locked_seeds(next_seeds, None)
         if len(self.pools) == 1:
             p0 = self.pools[0]
             if active_mask is None:

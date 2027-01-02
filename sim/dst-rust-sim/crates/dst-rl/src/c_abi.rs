@@ -158,6 +158,8 @@ pub struct PoolOptions {
     pub scenario_mix: Option<Vec<String>>,
     pub lane_scenarios: Option<Vec<String>>,
     pub torch_toss_skill: Option<bool>,
+    #[serde(default)]
+    pub allow_locked_test_eval: Option<bool>,
 }
 
 impl PoolOptions {
@@ -188,11 +190,24 @@ impl PoolOptions {
                 || self.shard.is_some()
                 || self.scenario_mix.is_some()
                 || self.lane_scenarios.is_some()
-                || self.torch_toss_skill.is_some())
+                || self.torch_toss_skill.is_some()
+                || self.allow_locked_test_eval.is_some())
         {
             return Err(RlError::Pool(
                 "worker, asset and scenario bank options require real_lua".into(),
             ));
+        }
+        if self.allow_locked_test_eval == Some(true) {
+            if self.seed < 1_000_000 {
+                return Err(RlError::Pool(
+                    "allow_locked_test_eval requires held-out seeds >= 1_000_000".into(),
+                ));
+            }
+            if self.enable_priv_obs.unwrap_or(false) {
+                return Err(RlError::Pool(
+                    "allow_locked_test_eval forbids enable_priv_obs".into(),
+                ));
+            }
         }
         Ok(scenario)
     }
@@ -575,6 +590,59 @@ pub unsafe extern "C" fn dst_pool_create_with_config(
         })
     })
     .unwrap_or(ptr::null_mut())
+}
+
+/// Validate an arena bank (DSTCA001 geometry, player anchors, archetypes, dropperweb layouts,
+/// or Guardian JSON bank) against the native simulator rules without booting Lua workers.
+/// Returns `0` when valid, `-1` on error (writing a NUL-terminated UTF-8 message into `err_buf`
+/// when non-null and `err_cap > 0`).
+///
+/// # Safety
+/// `cfg_json` must be null or a valid NUL-terminated UTF-8 JSON string. When `err_buf` is
+/// non-null, it must be writable for `err_cap` bytes.
+#[no_mangle]
+pub unsafe extern "C" fn dst_validate_arena_bank(
+    cfg_json: *const c_char,
+    err_buf: *mut u8,
+    err_cap: usize,
+) -> i32 {
+    let write_err = |msg: &str| {
+        if !err_buf.is_null() && err_cap > 0 {
+            let bytes = msg.as_bytes();
+            let copy_len = bytes.len().min(err_cap - 1);
+            ptr::copy_nonoverlapping(bytes.as_ptr(), err_buf, copy_len);
+            ptr::write(err_buf.add(copy_len), 0u8);
+        }
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        if cfg_json.is_null() {
+            write_err("null config json");
+            return -1;
+        }
+        let bytes = CStr::from_ptr(cfg_json).to_bytes();
+        if bytes.len() > 65536 || bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
+            write_err("invalid config json");
+            return -1;
+        }
+        let options: PoolOptions = match serde_json::from_slice(bytes) {
+            Ok(opts) => opts,
+            Err(err) => {
+                write_err(&err.to_string());
+                return -1;
+            }
+        };
+        match crate::real_lua_env::validate_arena_bank_options(&options) {
+            Ok(()) => 0,
+            Err(err) => {
+                write_err(&err.to_string());
+                -1
+            }
+        }
+    }))
+    .unwrap_or_else(|_| {
+        write_err("panic in dst_validate_arena_bank");
+        -1
+    })
 }
 
 /// Creates a new parallel `SimPool` (`scenario`: `0=OverworldSurvival`, `1=SpiderCombat`,

@@ -1050,6 +1050,140 @@ end
   }
 }
 
+export function matchActivationReceipt(nrl, activationId) {
+  if (!nrl || !activationId) return null;
+  if (nrl.completed_bridge_receipt?.activation_id === activationId) return nrl.completed_bridge_receipt;
+  if (nrl.last_receipt?.activation_id === activationId) return nrl.last_receipt;
+  return null;
+}
+
+function isCurrentActivationLagCompInvalid(obs, activationId) {
+  const bridgeMode = obs?.native_rl_mode;
+  if (
+    activationId
+    && bridgeMode?.last_disarmed_activation_id === activationId
+    && bridgeMode?.last_disarmed_reason === 'lag_compensation_not_confirmed_off'
+  ) {
+    return true;
+  }
+  const nrl = obs?.observation?.native_rl;
+  const supersededByActive = Boolean(nrl?.active === true && nrl?.activation_id && nrl.activation_id !== activationId);
+  const supersededByReceipt = Boolean(nrl?.last_receipt?.activation_id && nrl.last_receipt.activation_id !== activationId);
+  if (supersededByActive || supersededByReceipt) return false;
+  return obs?.lifecycle === 'in_game' && obs?.observation?.player?.movement_prediction !== false;
+}
+
+function classifyMatchedReceiptOutcome(
+  receipt,
+  {
+    isCombatTrial,
+    trackedIds,
+    confirmedDeadIds,
+    currentOutcome = null,
+    lagCompInvalid = false,
+    confirmedDeadBeforeFirstStep = false,
+    runnerInitiatedCleanup = false,
+    externalDisarmOutcome = null,
+  },
+) {
+  const hr = receipt.handoff_reason ?? 'completed';
+  if (hr === 'player_dead' || hr === 'player_died' || hr === 'Player has no health') {
+    return 'death';
+  }
+  if (
+    hr === 'lag_compensation_not_confirmed_off'
+    || currentOutcome === 'aborted_lag_compensation_not_off'
+    || (lagCompInvalid && ['disarmed_by_bridge', 'init_failed', 'targets_defeated', 'guardian_killed', 'threats_cleared', 'completed', 'timeout'].includes(hr))
+  ) {
+    return 'aborted_lag_compensation_not_off';
+  }
+  if (hr === 'disarmed_by_bridge' && !runnerInitiatedCleanup) {
+    return externalDisarmOutcome ?? 'disarmed_by_bridge';
+  }
+  if (['targets_defeated', 'guardian_killed', 'threats_cleared', 'disarmed_by_bridge', 'completed', 'timeout'].includes(hr)) {
+    if (isCombatTrial) {
+      if (Array.isArray(receipt.targets_confirmed_dead)) {
+        for (const did of receipt.targets_confirmed_dead) {
+          if (trackedIds.has(String(did))) confirmedDeadIds.add(String(did));
+        }
+      }
+      if (confirmedDeadIds.size >= trackedIds.size) {
+        if (confirmedDeadBeforeFirstStep) {
+          return 'target_died_before_policy_step';
+        }
+        const receiptSteps = Number(receipt.steps);
+        const receiptActions = Number(receipt.actions_dispatched);
+        const receiptRan = (Number.isFinite(receiptSteps) && receiptSteps > 0)
+          || (Number.isFinite(receiptActions) && receiptActions > 0);
+        return receiptRan ? 'victory' : 'target_died_before_policy_step';
+      }
+      if (['targets_defeated', 'guardian_killed'].includes(hr)) return 'unconfirmed_targets';
+    }
+    if (hr === 'disarmed_by_bridge' && currentOutcome) return currentOutcome;
+    return hr;
+  }
+  return hr;
+}
+
+export function isOperatorCancellationOutcome(outcome) {
+  if (typeof outcome !== 'string') return false;
+  return outcome === 'stopped_by_hud'
+    || outcome === 'revoked_manual_takeover'
+    || outcome === 'revoked'
+    || outcome === 'stopped_by_agent'
+    || outcome === 'toggled_off'
+    || outcome === 'passive_guard_off'
+    || outcome === 'stopped_by_user'
+    || outcome === 'rearmed'
+    || outcome === 'ownership_changed'
+    || outcome === 'session_changed'
+    || outcome.startsWith('cancelled_');
+}
+
+function isExternalDisarmHandoffReason(handoffReason) {
+  if (typeof handoffReason !== 'string') return false;
+  return handoffReason === 'disarmed_by_bridge'
+    || isOperatorCancellationOutcome(handoffReason);
+}
+
+function detectGuardStopOutcome(nrl, baselineGuardStopSeq, activationId) {
+  if (!nrl || typeof nrl !== 'object') return null;
+  const obsGuardStopSeq = Number(nrl.guard_stop_seq) || 0;
+  if (obsGuardStopSeq > baselineGuardStopSeq) {
+    const reason = typeof nrl.guard_stop_reason === 'string' && nrl.guard_stop_reason.trim()
+      ? nrl.guard_stop_reason.trim()
+      : 'stopped_by_hud';
+    if (reason === 'stopped_by_hud') return 'stopped_by_hud';
+    if (reason === 'revoked') return 'revoked_manual_takeover';
+    return `cancelled_${reason}`;
+  }
+  if (activationId && nrl.revoked_activation_id === activationId) {
+    if (nrl.revoked_status === 'failed') return null;
+    if (
+      nrl.revoked_status === 'cancelled'
+      || /manual|takeover|hud/i.test(String(nrl.revoked_reason ?? ''))
+    ) {
+      return 'revoked_manual_takeover';
+    }
+    return null;
+  }
+  return null;
+}
+
+function classifyBridgeDisarmReason(reason) {
+  if (typeof reason !== 'string' || !reason.trim()) return 'disarmed_by_bridge';
+  const clean = reason.trim();
+  if (clean === 'stop_requested') return 'stopped_by_agent';
+  if (clean === 'manual_disarm') return 'disarmed_by_bridge';
+  if (clean === 'rearmed') return 'rearmed';
+  if (clean === 'ownership_changed') return 'ownership_changed';
+  if (clean === 'session_changed') return 'session_changed';
+  if (clean === 'manual_takeover_or_session_mismatch' || clean === 'revoked') return 'revoked_manual_takeover';
+  if (clean === 'stopped_by_hud') return 'stopped_by_hud';
+  if (clean === 'disabled') return 'disarmed_by_bridge';
+  return null;
+}
+
 export async function executeLiveTrialCase({
   callTool,
   scenario,
@@ -1063,9 +1197,116 @@ export async function executeLiveTrialCase({
   viewerBin = DEFAULT_VIEWER_BIN,
   stamp,
   pollIntervalMs = 500,
+  initialObs = null,
+  expectedSession: suiteExpectedSession = null,
+  baselineGuardStopSeq: suiteBaselineGuardStopSeq = null,
+  baselineBridgeStopSeq: suiteBaselineBridgeStopSeq = null,
   resetPolicy = async (body = {}) => (policyBase ? fetchJson(`${policyBase}/reset`, { method: 'POST', body }) : null),
 }) {
-  const obs0 = await callTool('dst_observe', { raw: true });
+  const obs0 = initialObs ?? await callTool('dst_observe', { raw: true });
+  const obs0GuardStopSeq = Number(obs0.observation?.native_rl?.guard_stop_seq) || 0;
+  const obs0BridgeStopSeq = Number(obs0.native_rl_mode?.bridge_stop_seq) || 0;
+  const obs0LagCompOff = typeof obs0.observation?.player?.movement_prediction === 'boolean'
+    ? (obs0.observation.player.movement_prediction === false)
+    : null;
+  if (suiteExpectedSession !== null && obs0.session !== suiteExpectedSession) {
+    return {
+      scenario: scenario.name,
+      shard: scenario.shard,
+      task_mode: scenario.task_mode,
+      session: obs0.session ?? null,
+      target_ids: [],
+      activation_id: null,
+      disarm_error: null,
+      receipt_matched: false,
+      outcome: 'session_changed',
+      cancelled_by_operator: true,
+      operator_stop_reason: 'session_changed',
+      aborted_before_arm: true,
+      lag_compensation_off: obs0LagCompOff === false ? false : null,
+      final_guard_stop_seq: obs0GuardStopSeq,
+      final_bridge_stop_seq: obs0BridgeStopSeq,
+      steps: null,
+      actions_dispatched: null,
+      hits_taken: null,
+      damage_taken: null,
+      charlie_verified: false,
+      charlie_hits: null,
+      rtt_last_ms: null,
+      rtt_max_ms: null,
+      duration_s: 0,
+      trace_path: null,
+      dstreplay_path: null,
+      telemetry_sidecar_path: null,
+    };
+  }
+  if (suiteBaselineGuardStopSeq !== null && obs0GuardStopSeq > suiteBaselineGuardStopSeq) {
+    const preStopOutcome = detectGuardStopOutcome(
+      obs0.observation?.native_rl,
+      suiteBaselineGuardStopSeq,
+      null,
+    ) ?? 'stopped_by_hud';
+    return {
+      scenario: scenario.name,
+      shard: scenario.shard,
+      task_mode: scenario.task_mode,
+      session: obs0.session ?? null,
+      target_ids: [],
+      activation_id: null,
+      disarm_error: null,
+      receipt_matched: false,
+      outcome: preStopOutcome,
+      cancelled_by_operator: true,
+      operator_stop_reason: preStopOutcome,
+      aborted_before_arm: true,
+      lag_compensation_off: obs0LagCompOff === false ? false : null,
+      final_guard_stop_seq: obs0GuardStopSeq,
+      final_bridge_stop_seq: obs0BridgeStopSeq,
+      steps: null,
+      actions_dispatched: null,
+      hits_taken: null,
+      damage_taken: null,
+      charlie_verified: false,
+      charlie_hits: null,
+      rtt_last_ms: null,
+      rtt_max_ms: null,
+      duration_s: 0,
+      trace_path: null,
+      dstreplay_path: null,
+      telemetry_sidecar_path: null,
+    };
+  }
+  if (suiteBaselineBridgeStopSeq !== null && obs0BridgeStopSeq > suiteBaselineBridgeStopSeq) {
+    return {
+      scenario: scenario.name,
+      shard: scenario.shard,
+      task_mode: scenario.task_mode,
+      session: obs0.session ?? null,
+      target_ids: [],
+      activation_id: null,
+      disarm_error: null,
+      receipt_matched: false,
+      outcome: 'stopped_by_agent',
+      cancelled_by_operator: true,
+      operator_stop_reason: 'stopped_by_agent',
+      aborted_before_arm: true,
+      lag_compensation_off: obs0LagCompOff === false ? false : null,
+      final_guard_stop_seq: obs0GuardStopSeq,
+      final_bridge_stop_seq: obs0BridgeStopSeq,
+      steps: null,
+      actions_dispatched: null,
+      hits_taken: null,
+      damage_taken: null,
+      charlie_verified: false,
+      charlie_hits: null,
+      rtt_last_ms: null,
+      rtt_max_ms: null,
+      duration_s: 0,
+      trace_path: null,
+      dstreplay_path: null,
+      telemetry_sidecar_path: null,
+    };
+  }
   const { targetIds, encounterTargetIds } = verifyLiveScenarioPreconditions(obs0, scenario);
 
   const runId = `nrl_${backend}_${scenario.name}_${stamp}`.slice(0, 80);
@@ -1077,13 +1318,21 @@ export async function executeLiveTrialCase({
   const isCombatTrial = trackedIds.size > 0;
 
   let outcome = isCombatTrial ? 'timeout' : 'survived';
+  let externalDisarmReason = null;
+  let activationRan = false;
+  let confirmedDeadBeforeFirstStep = false;
+  const preflightGuardStopSeq = suiteBaselineGuardStopSeq !== null
+    ? suiteBaselineGuardStopSeq
+    : obs0GuardStopSeq;
+  const preflightBridgeStopSeq = suiteBaselineBridgeStopSeq !== null
+    ? suiteBaselineBridgeStopSeq
+    : obs0BridgeStopSeq;
   const startedAt = Date.now();
 
   let disarmError = null;
-  if (backend !== 'lua') await resetPolicy({});
   try {
-    await callTool('dst_demo_record', { active: true, run_id: runId, source: 'bot', hz: 20, schema: 'arena' });
-    demoArmed = true;
+    // Acquire exclusive trial ownership FIRST (require_idle + stop/session fences) BEFORE
+    // touching shared resources (policy server recurrent state or arena demo recording).
     const armArgs = {
       active: true,
       backend,
@@ -1092,56 +1341,209 @@ export async function executeLiveTrialCase({
       target_ids: targetIds.length > 0 ? targetIds : encounterTargetIds,
       timeout_seconds: timeoutSec,
       expected_session: obs0.session,
+      expected_guard_stop_seq: preflightGuardStopSeq,
+      expected_bridge_stop_seq: preflightBridgeStopSeq,
+      require_idle: true,
     };
     if (backend !== 'lua') armArgs.port = policyPort;
     if (specialist) armArgs.specialist = specialist;
-    armed = await callTool('dst_native_rl_mode', armArgs);
-
-    while (Date.now() - startedAt < (timeoutSec + 5) * 1000) {
-      await new Promise(r => setTimeout(r, pollIntervalMs));
-      lastObs = await callTool('dst_observe', { raw: true });
-      const nrl = lastObs.observation?.native_rl;
-      if (lastObs.lifecycle !== 'in_game') {
-        outcome = lastObs.lifecycle === 'ghost' ? 'death' : `lifecycle_${lastObs.lifecycle}`;
-        break;
+    try {
+      armed = await callTool('dst_native_rl_mode', armArgs);
+    } catch (err) {
+      const msg = err?.message ?? String(err);
+      if (/Operator stop or manual takeover occurred before arming native_rl/i.test(msg)) {
+        const postStopObs = await callTool('dst_observe', { raw: true }).catch(() => null);
+        if (postStopObs) lastObs = postStopObs;
+        outcome = detectGuardStopOutcome(
+          lastObs.observation?.native_rl,
+          preflightGuardStopSeq,
+          null,
+        ) ?? 'stopped_by_hud';
+        externalDisarmReason = outcome;
+      } else if (/Operator stop occurred before arming native_rl/i.test(msg)) {
+        const postStopObs = await callTool('dst_observe', { raw: true }).catch(() => null);
+        if (postStopObs) lastObs = postStopObs;
+        outcome = 'stopped_by_agent';
+        externalDisarmReason = 'stopped_by_agent';
+      } else if (/The client session changed before arming native_rl/i.test(msg)) {
+        const postStopObs = await callTool('dst_observe', { raw: true }).catch(() => null);
+        if (postStopObs) lastObs = postStopObs;
+        outcome = 'session_changed';
+        externalDisarmReason = 'session_changed';
+      } else if (/Another native_rl encounter owns the client/i.test(msg)) {
+        const postStopObs = await callTool('dst_observe', { raw: true }).catch(() => null);
+        if (postStopObs) lastObs = postStopObs;
+        outcome = 'ownership_changed';
+        externalDisarmReason = 'ownership_changed';
+      } else {
+        throw err;
       }
-      if (lastObs.observation?.player?.movement_prediction !== false) {
-        outcome = 'aborted_lag_compensation_not_off';
-        break;
-      }
-      if (isCombatTrial) {
-        const obsAll = [
-          ...(Array.isArray(lastObs.observation?.mobs) ? lastObs.observation.mobs : []),
-          ...(Array.isArray(lastObs.observation?.targets) ? lastObs.observation.targets : []),
-        ];
-        for (const ent of obsAll) {
-          if (!ent) continue;
-          const eid = ent.target_id !== undefined && ent.target_id !== null ? String(ent.target_id) : null;
-          if (eid && trackedIds.has(eid)
-            && (ent.dead === true || ent.is_dead === true || ent.corpse === true)) {
-            confirmedDeadIds.add(eid);
-          }
-        }
-        const nrlMatchesActivation = Boolean(nrl && armed?.activation_id && nrl.activation_id === armed.activation_id);
-        if (nrlMatchesActivation && Array.isArray(nrl.targets_confirmed_dead)) {
-          for (const did of nrl.targets_confirmed_dead) {
-            if (trackedIds.has(String(did))) confirmedDeadIds.add(String(did));
-          }
-        }
-        const allConfirmedDead = confirmedDeadIds.size >= trackedIds.size;
-        const hostConfirmedWin = nrlMatchesActivation
-          && (nrl.targets_total ?? 0) >= trackedIds.size
-          && (nrl.targets_defeated ?? 0) >= trackedIds.size
-          && (nrl.targets_alive ?? 1) === 0;
+    }
+    const armedAckSeq = Number(armed?.ack_guard_stop_seq) || 0;
+    const armedBridgeStopSeq = Number(armed?.bridge_stop_seq) || 0;
 
-        if (allConfirmedDead || hostConfirmedWin) {
-          outcome = 'victory';
+    if (externalDisarmReason !== null) {
+      // Rejected atomically by bridge before arming due to intervening operator stop or ownership.
+    } else if (armedAckSeq > preflightGuardStopSeq) {
+      // Belt-and-suspenders fallback when a custom test double did not enforce expected_guard_stop_seq.
+      const postStopObs = await callTool('dst_observe', { raw: true }).catch(() => null);
+      if (postStopObs) lastObs = postStopObs;
+      outcome = detectGuardStopOutcome(
+        lastObs.observation?.native_rl,
+        preflightGuardStopSeq,
+        armed?.activation_id,
+      ) ?? 'stopped_by_hud';
+      externalDisarmReason = outcome;
+    } else if (armedBridgeStopSeq > preflightBridgeStopSeq) {
+      const postStopObs = await callTool('dst_observe', { raw: true }).catch(() => null);
+      if (postStopObs) lastObs = postStopObs;
+      outcome = 'stopped_by_agent';
+      externalDisarmReason = 'stopped_by_agent';
+    } else {
+      // Ownership acquired. Do NOT call resetPolicy here — Lua sends reset_hidden=true on step 0
+      // for each unique activation_id, so a concurrent /reset would race step 0's recurrent state.
+      // Acquire arena recording atomically only if the bridge recorder is idle.
+      try {
+        await callTool('dst_demo_record', {
+          active: true,
+          run_id: runId,
+          source: 'bot',
+          hz: 20,
+          schema: 'arena',
+          require_idle: true,
+        });
+        demoArmed = true;
+      } catch (err) {
+        if (!/Another demo recording is already active/i.test(err?.message ?? String(err))) {
+          throw err;
+        }
+      }
+      const baselineGuardStopSeq = preflightGuardStopSeq;
+      while (Date.now() - startedAt < (timeoutSec + 5) * 1000) {
+        await new Promise(r => setTimeout(r, pollIntervalMs));
+        lastObs = await callTool('dst_observe', { raw: true });
+        const nrl = lastObs.observation?.native_rl;
+        const polledReceipt = matchActivationReceipt(nrl, armed.activation_id);
+        if (polledReceipt) {
+          const polledBridgeMode = lastObs.native_rl_mode;
+          const polledBridgeDisarm = (
+            polledBridgeMode
+            && typeof polledBridgeMode === 'object'
+            && polledBridgeMode.last_disarmed_activation_id === armed.activation_id
+          )
+            ? classifyBridgeDisarmReason(polledBridgeMode.last_disarmed_reason)
+            : null;
+          outcome = classifyMatchedReceiptOutcome(polledReceipt, {
+            isCombatTrial,
+            trackedIds,
+            confirmedDeadIds,
+            lagCompInvalid: isCurrentActivationLagCompInvalid(lastObs, armed.activation_id),
+            runnerInitiatedCleanup: false,
+            externalDisarmOutcome: polledBridgeDisarm,
+          });
+          if (
+            outcome !== 'aborted_lag_compensation_not_off'
+            && isExternalDisarmHandoffReason(polledReceipt.handoff_reason)
+          ) {
+            externalDisarmReason = polledBridgeDisarm ?? polledReceipt.handoff_reason;
+          }
           break;
         }
-      }
-      if (nrl && nrl.active === false && nrl.last_receipt?.activation_id === armed.activation_id) {
-        outcome = nrl.last_receipt.handoff_reason ?? 'completed';
-        break;
+        const cancelledOutcome = detectGuardStopOutcome(nrl, baselineGuardStopSeq, armed.activation_id);
+        if (cancelledOutcome) {
+          outcome = cancelledOutcome;
+          externalDisarmReason = cancelledOutcome;
+          break;
+        }
+        if (obs0.session && lastObs.session && lastObs.session !== obs0.session) {
+          outcome = 'session_changed';
+          externalDisarmReason = 'session_changed';
+          break;
+        }
+        if (nrl?.active === true && nrl?.activation_id && armed?.activation_id && nrl.activation_id !== armed.activation_id) {
+          outcome = 'rearmed';
+          externalDisarmReason = 'rearmed';
+          break;
+        }
+        const bridgeMode = lastObs.native_rl_mode;
+        if (
+          bridgeMode
+          && typeof bridgeMode === 'object'
+          && armed?.activation_id
+          && bridgeMode.last_disarmed_activation_id === armed.activation_id
+        ) {
+          if (bridgeMode.last_disarmed_reason === 'lag_compensation_not_confirmed_off') {
+            outcome = 'aborted_lag_compensation_not_off';
+            break;
+          }
+          if (bridgeMode.last_disarmed_reason === 'lifecycle_or_observation_changed') {
+            outcome = lastObs.lifecycle === 'ghost' ? 'death' : 'lifecycle_or_observation_changed';
+            break;
+          }
+          const bridgeCancel = classifyBridgeDisarmReason(bridgeMode.last_disarmed_reason);
+          if (bridgeCancel) {
+            outcome = bridgeCancel;
+            externalDisarmReason = bridgeCancel;
+            break;
+          }
+        }
+        if (
+          bridgeMode
+          && typeof bridgeMode === 'object'
+          && Number(bridgeMode.bridge_stop_seq) > preflightBridgeStopSeq
+        ) {
+          outcome = 'stopped_by_agent';
+          externalDisarmReason = 'stopped_by_agent';
+          break;
+        }
+        if (lastObs.lifecycle !== 'in_game') {
+          outcome = lastObs.lifecycle === 'ghost' ? 'death' : `lifecycle_${lastObs.lifecycle}`;
+          break;
+        }
+        if (lastObs.observation?.player?.movement_prediction !== false) {
+          outcome = 'aborted_lag_compensation_not_off';
+          break;
+        }
+        if (isCombatTrial) {
+          const obsAll = [
+            ...(Array.isArray(lastObs.observation?.mobs) ? lastObs.observation.mobs : []),
+            ...(Array.isArray(lastObs.observation?.targets) ? lastObs.observation.targets : []),
+          ];
+          for (const ent of obsAll) {
+            if (!ent) continue;
+            const eid = ent.target_id !== undefined && ent.target_id !== null ? String(ent.target_id) : null;
+            if (eid && trackedIds.has(eid)
+              && (ent.dead === true || ent.is_dead === true || ent.corpse === true)) {
+              confirmedDeadIds.add(eid);
+            }
+          }
+          const nrlMatchesActivation = Boolean(nrl && armed?.activation_id && nrl.activation_id === armed.activation_id);
+          if (nrlMatchesActivation) {
+            if ((Number(nrl.step) || 0) > 0 || (Number(nrl.actions_dispatched) || 0) > 0) {
+              activationRan = true;
+            }
+            if (Array.isArray(nrl.targets_confirmed_dead)) {
+              for (const did of nrl.targets_confirmed_dead) {
+                if (trackedIds.has(String(did))) confirmedDeadIds.add(String(did));
+              }
+            }
+          }
+          if (confirmedDeadIds.size >= trackedIds.size) {
+            if (activationRan) {
+              outcome = 'victory';
+            } else {
+              const hasExplicitZeroCounters = nrlMatchesActivation
+                && (nrl.step !== undefined || nrl.actions_dispatched !== undefined)
+                && (Number(nrl.step) || 0) === 0
+                && (Number(nrl.actions_dispatched) || 0) === 0;
+              if (!nrlMatchesActivation || hasExplicitZeroCounters) {
+                confirmedDeadBeforeFirstStep = true;
+              }
+              outcome = 'target_died_before_policy_step';
+            }
+            break;
+          }
+        }
       }
     }
   } finally {
@@ -1156,20 +1558,30 @@ export async function executeLiveTrialCase({
       });
     }
     if (demoArmed) {
-      await callTool('dst_demo_record', { active: false }).catch(() => {});
+      await callTool('dst_demo_record', { active: false, expected_run_id: runId }).catch(() => {});
     }
     if (armed?.activation_id) {
       await resetPolicy({ session: obs0.session, activation_id: armed.activation_id }).catch(() => {});
     }
   }
 
-  // When the loop exits before the client's next exchange heartbeat delivers last_receipt
+  const finalBaselineGuardStopSeq = preflightGuardStopSeq;
+  const cancelledBeforeReceipt = externalDisarmReason !== null
+    || isOperatorCancellationOutcome(outcome)
+    || Boolean(detectGuardStopOutcome(
+      lastObs.observation?.native_rl,
+      finalBaselineGuardStopSeq,
+      armed?.activation_id,
+    ));
+
+  // When the loop exits before the client's next exchange heartbeat delivers a matching receipt
   // (e.g., victory, timeout, death), briefly poll dst_observe({ raw: true }) after disarming
-  // so the activation-matched receipt is reliably captured.
+  // so the activation-matched receipt (completed_bridge_receipt or last_receipt) is captured.
   if (
     armed?.activation_id
     && disarmError === null
-    && lastObs.observation?.native_rl?.last_receipt?.activation_id !== armed.activation_id
+    && !cancelledBeforeReceipt
+    && !matchActivationReceipt(lastObs.observation?.native_rl, armed.activation_id)
   ) {
     const receiptDelayMs = Math.min(pollIntervalMs, 250);
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -1177,35 +1589,100 @@ export async function executeLiveTrialCase({
       const polled = await callTool('dst_observe', { raw: true }).catch(() => null);
       if (!polled) continue;
       lastObs = polled;
-      if (polled.observation?.native_rl?.last_receipt?.activation_id === armed.activation_id) {
+      if (matchActivationReceipt(polled.observation?.native_rl, armed.activation_id)) {
+        break;
+      }
+      if (detectGuardStopOutcome(polled.observation?.native_rl, finalBaselineGuardStopSeq, armed.activation_id)) {
         break;
       }
     }
   }
 
-  const obsReceipt = lastObs.observation?.native_rl?.last_receipt;
-  const matchedReceipt = obsReceipt && armed?.activation_id && obsReceipt.activation_id === armed.activation_id
-    ? obsReceipt
-    : null;
+  const finalNrl = lastObs.observation?.native_rl;
+  const matchedReceipt = matchActivationReceipt(finalNrl, armed?.activation_id);
+  const freshStopAfterPreflight = detectGuardStopOutcome(
+    finalNrl,
+    finalBaselineGuardStopSeq,
+    armed?.activation_id,
+  );
+  let ownershipStopReason = null;
+  if (disarmError && /different native_rl activation owns the client/i.test(disarmError)) {
+    ownershipStopReason = 'ownership_changed';
+  } else if (disarmError && /session changed/i.test(disarmError)) {
+    ownershipStopReason = 'session_changed';
+  } else if (obs0.session && lastObs.session && lastObs.session !== obs0.session) {
+    ownershipStopReason = 'session_changed';
+  } else if (finalNrl?.active === true && finalNrl?.activation_id && armed?.activation_id && finalNrl.activation_id !== armed.activation_id) {
+    ownershipStopReason = 'ownership_changed';
+  }
+  if (matchedReceipt) {
+    const runnerInitiatedCleanup = externalDisarmReason === null && !isOperatorCancellationOutcome(outcome);
+    outcome = classifyMatchedReceiptOutcome(matchedReceipt, {
+      isCombatTrial,
+      trackedIds,
+      confirmedDeadIds,
+      currentOutcome: outcome,
+      lagCompInvalid: isCurrentActivationLagCompInvalid(lastObs, armed?.activation_id),
+      confirmedDeadBeforeFirstStep,
+      runnerInitiatedCleanup,
+      externalDisarmOutcome: externalDisarmReason,
+    });
+    // Post-cleanup `disarmed_by_bridge` is expected from the runner's own `finally` disarm;
+    // only non-cleanup operator cancellations (e.g. `rearmed`, `stopped_by_hud`, `revoked`,
+    // `stopped_by_agent`) arriving after cleanup should trigger operator cancellation.
+    if (isOperatorCancellationOutcome(matchedReceipt.handoff_reason) && externalDisarmReason === null) {
+      externalDisarmReason = matchedReceipt.handoff_reason;
+    }
+  } else if (freshStopAfterPreflight) {
+    outcome = freshStopAfterPreflight;
+  } else if (ownershipStopReason && (outcome === 'timeout' || outcome === 'survived')) {
+    outcome = ownershipStopReason;
+  }
+  const finalBridgeStopSeq = Math.max(
+    preflightBridgeStopSeq,
+    Number(lastObs.native_rl_mode?.bridge_stop_seq) || 0,
+  );
+  const operatorStopReason = externalDisarmReason
+    ?? freshStopAfterPreflight
+    ?? (finalBridgeStopSeq > preflightBridgeStopSeq ? 'stopped_by_agent' : null)
+    ?? ownershipStopReason
+    ?? (isOperatorCancellationOutcome(outcome) ? outcome : null);
   const charlieVerified = matchedReceipt?.charlie_telemetry_available === true;
-  const rawTrace = join(REPO_ROOT, '.local/human-demos', `${runId}.jsonl`);
+  const rawTrace = demoArmed ? join(REPO_ROOT, '.local/human-demos', `${runId}.jsonl`) : null;
   let convertReport = null;
-  if (existsSync(rawTrace) && existsSync(viewerBin)) {
+  if (rawTrace && existsSync(rawTrace) && existsSync(viewerBin)) {
     convertReport = await runConvertToDstReplay({
       viewerBin,
       tracePath: rawTrace,
       outputPath: join(outDir, `${runId}.dstreplay`),
     });
   }
+  const abortedBeforeArm = armed === null && operatorStopReason !== null;
+  const activationLagCompViolation = outcome === 'aborted_lag_compensation_not_off'
+    || obs0LagCompOff === false
+    || isCurrentActivationLagCompInvalid(lastObs, armed?.activation_id);
+  const trialLagCompOff = activationLagCompViolation
+    ? false
+    : (!abortedBeforeArm && obs0LagCompOff === true ? true : null);
   return {
     scenario: scenario.name,
     shard: scenario.shard,
     task_mode: scenario.task_mode,
+    session: lastObs.session ?? obs0.session ?? null,
     target_ids: targetIds,
     activation_id: armed?.activation_id ?? null,
     disarm_error: disarmError,
     receipt_matched: matchedReceipt !== null,
     outcome,
+    cancelled_by_operator: operatorStopReason !== null,
+    operator_stop_reason: operatorStopReason,
+    aborted_before_arm: abortedBeforeArm,
+    lag_compensation_off: trialLagCompOff,
+    final_guard_stop_seq: Math.max(
+      preflightGuardStopSeq,
+      Number(finalNrl?.guard_stop_seq) || 0,
+    ),
+    final_bridge_stop_seq: finalBridgeStopSeq,
     steps: matchedReceipt ? (matchedReceipt.steps ?? 0) : null,
     actions_dispatched: matchedReceipt ? (matchedReceipt.actions_dispatched ?? 0) : null,
     hits_taken: matchedReceipt ? (matchedReceipt.hits_taken ?? 0) : null,
@@ -1215,7 +1692,7 @@ export async function executeLiveTrialCase({
     rtt_last_ms: matchedReceipt?.rtt_last_ms ?? null,
     rtt_max_ms: matchedReceipt?.rtt_max_ms ?? null,
     duration_s: Number(((Date.now() - startedAt) / 1000).toFixed(2)),
-    trace_path: existsSync(rawTrace) ? rawTrace : null,
+    trace_path: rawTrace && existsSync(rawTrace) ? rawTrace : null,
     dstreplay_path: convertReport?.dstreplay_path ?? null,
     telemetry_sidecar_path: convertReport?.telemetry_sidecar_path ?? null,
   };
@@ -1267,22 +1744,62 @@ export async function runLiveTrialSuite(opts) {
   await mkdir(outDir, { recursive: true });
   let spawnedSrv = null;
   let activeKey = null;
-  const client = new Client({ name: 'dst-native-rl-trial', version: '0.1.0' });
-  const transport = new StreamableHTTPClientTransport(new URL(`${opts.bridgeUrl}/mcp`));
+  const useCustomCallTool = typeof opts.callTool === 'function';
+  const client = useCustomCallTool ? null : new Client({ name: 'dst-native-rl-trial', version: '0.1.0' });
+  const transport = useCustomCallTool ? null : new StreamableHTTPClientTransport(new URL(`${opts.bridgeUrl}/mcp`));
   const trials = [];
   const checkpointsUsed = {};
+  let abortedReason = null;
+  let suiteSession = null;
+  let suiteGuardStopSeq = null;
+  let suiteBridgeStopSeq = null;
 
   try {
-    await client.connect(transport);
-    const callTool = async (name, args = {}) => {
-      const res = await client.callTool({ name, arguments: args });
-      if (res.isError) {
-        throw new Error(`MCP ${name} failed: ${JSON.stringify(res.structuredContent ?? res.content)}`);
-      }
-      return res.structuredContent ?? res;
-    };
+    if (!useCustomCallTool) await client.connect(transport);
+    const callTool = useCustomCallTool
+      ? opts.callTool
+      : async (name, args = {}) => {
+        const res = await client.callTool({ name, arguments: args });
+        if (res.isError) {
+          throw new Error(`MCP ${name} failed: ${JSON.stringify(res.structuredContent ?? res.content)}`);
+        }
+        return res.structuredContent ?? res;
+      };
 
-    for (const sc of scenarios) {
+    // Capture the initial session and stop baselines BEFORE spawning/checking any policy server
+    // so an operator stop or reconnect during startup cannot be adopted as the new baseline.
+    const initObs = await callTool('dst_observe', { raw: true });
+    suiteSession = initObs?.session ?? null;
+    suiteGuardStopSeq = Number(initObs?.observation?.native_rl?.guard_stop_seq) || 0;
+    suiteBridgeStopSeq = Number(initObs?.native_rl_mode?.bridge_stop_seq) || 0;
+
+    for (let scIdx = 0; scIdx < scenarios.length; scIdx++) {
+      const sc = scenarios[scIdx];
+      let preScenarioObs = scIdx === 0 ? initObs : null;
+      if (scIdx > 0) {
+        const betweenObs = await callTool('dst_observe', { raw: true });
+        preScenarioObs = betweenObs;
+        if (suiteSession !== null && betweenObs?.session !== suiteSession) {
+          abortedReason = 'session_changed';
+          break;
+        }
+        const betweenStop = detectGuardStopOutcome(
+          betweenObs?.observation?.native_rl,
+          suiteGuardStopSeq ?? 0,
+          null,
+        );
+        if (betweenStop) {
+          abortedReason = betweenStop;
+          break;
+        }
+        if (
+          suiteBridgeStopSeq !== null
+          && (Number(betweenObs?.native_rl_mode?.bridge_stop_seq) || 0) > suiteBridgeStopSeq
+        ) {
+          abortedReason = 'stopped_by_agent';
+          break;
+        }
+      }
       const useLua = opts.backend === 'lua';
       const targetSpecialist = (opts.specialist && opts.specialist !== 'auto')
         ? opts.specialist
@@ -1329,6 +1846,8 @@ export async function runLiveTrialSuite(opts) {
           shard: health.shard,
         };
       const policyPort = policyBase ? Number(new URL(policyBase).port || 8771) : undefined;
+      // When HTTP policy preparation ran (!useLua), force executeLiveTrialCase to fetch a fresh
+      // post-prep observation and compare it against the pre-prep stop/session baselines.
       const trial = await executeLiveTrialCase({
         callTool,
         scenario: sc,
@@ -1341,7 +1860,45 @@ export async function runLiveTrialSuite(opts) {
         outDir,
         viewerBin: opts.viewerBin,
         stamp,
+        initialObs: useLua ? preScenarioObs : null,
+        expectedSession: suiteSession,
+        baselineGuardStopSeq: suiteGuardStopSeq,
+        baselineBridgeStopSeq: suiteBridgeStopSeq,
+        ...(opts.pollIntervalMs !== undefined ? { pollIntervalMs: opts.pollIntervalMs } : {}),
+        ...(typeof opts.resetPolicy === 'function' ? { resetPolicy: opts.resetPolicy } : {}),
       });
+      if (suiteSession === null && trial.session) {
+        suiteSession = trial.session;
+      }
+      if (
+        Number.isInteger(trial.final_guard_stop_seq)
+        && (suiteSession === null || trial.session === suiteSession)
+      ) {
+        suiteGuardStopSeq = suiteGuardStopSeq === null
+          ? trial.final_guard_stop_seq
+          : Math.max(suiteGuardStopSeq, trial.final_guard_stop_seq);
+      }
+      if (
+        Number.isInteger(trial.final_bridge_stop_seq)
+        && (suiteSession === null || trial.session === suiteSession)
+      ) {
+        suiteBridgeStopSeq = suiteBridgeStopSeq === null
+          ? trial.final_bridge_stop_seq
+          : Math.max(suiteBridgeStopSeq, trial.final_bridge_stop_seq);
+      }
+      if (trial.aborted_before_arm) {
+        abortedReason = trial.operator_stop_reason ?? trial.outcome;
+        if (trials.length === 0) {
+          trials.push({
+            ...trial,
+            backend: opts.backend,
+            specialist: verifiedSpec?.specialist ?? targetSpecialist,
+            checkpoint: verifiedSpec?.checkpoint ?? 'pure_lua_distilled',
+            checkpoint_sha256: verifiedSpec?.checkpoint_sha256 ?? null,
+          });
+        }
+        break;
+      }
       trials.push({
         ...trial,
         backend: opts.backend,
@@ -1349,9 +1906,24 @@ export async function runLiveTrialSuite(opts) {
         checkpoint: verifiedSpec?.checkpoint ?? 'pure_lua_distilled',
         checkpoint_sha256: verifiedSpec?.checkpoint_sha256 ?? null,
       });
+      if (trial.cancelled_by_operator || isOperatorCancellationOutcome(trial.outcome)) {
+        abortedReason = trial.operator_stop_reason ?? trial.outcome;
+        break;
+      }
     }
 
     const firstMeta = checkpointsUsed[scenarios[0].name] ?? {};
+    const executedTrials = trials.filter(t => !t.aborted_before_arm);
+    const initLagCompOff = typeof initObs?.observation?.player?.movement_prediction === 'boolean'
+      ? (initObs.observation.player.movement_prediction === false)
+      : null;
+    const anyLagCompViolation = initLagCompOff === false
+      || trials.some(t => t.outcome === 'aborted_lag_compensation_not_off' || t.lag_compensation_off === false);
+    const scoreboardLagCompOff = anyLagCompViolation
+      ? false
+      : (executedTrials.length > 0 && executedTrials.every(t => t.lag_compensation_off === true)
+        ? true
+        : null);
     const scoreboard = {
       mode: 'live',
       schema_version: 'dst_native_v1.2',
@@ -1359,14 +1931,18 @@ export async function runLiveTrialSuite(opts) {
       checkpoint: firstMeta.checkpoint ?? primaryCheckpoint,
       checkpoint_sha256: firstMeta.checkpoint_sha256 ?? null,
       checkpoints_by_scenario: checkpointsUsed,
-      lag_compensation_off: true,
+      lag_compensation_off: scoreboardLagCompOff,
+      aborted_by_operator: abortedReason !== null,
+      aborted_reason: abortedReason,
+      planned_scenarios: scenarios.length,
+      completed_scenarios: executedTrials.length,
       trials,
     };
     const scoreboardPath = join(outDir, 'scoreboard.json');
     await writeFile(scoreboardPath, JSON.stringify(scoreboard, null, 2) + '\n', 'utf8');
     return { scoreboard, scoreboardPath };
   } finally {
-    await client.close().catch(() => {});
+    if (client) await client.close().catch(() => {});
     if (spawnedSrv) await spawnedSrv.stop();
   }
 }

@@ -2351,8 +2351,12 @@ fn extract_view(
         }
 
         // Derive native WORLD_PRIMARY (`LeftClick`) action from entity tags + equipped tool.
+        // Mirror live `native_rl_host.lua` parity: expose `ATTACK` only when the entity is
+        // explicitly designated, hostile (`hostile`/`monster`/`epic`), or actively aggroed.
+        let is_designated_target = designated_targets.contains(&g);
         let attackable = has_combat && !is_dead_or_corpse && !has_noattack && !has_invisible;
-        let (primary_action, primary_kind) = if attackable && (is_hostile || is_aggroed) {
+        let allow_attack = is_designated_target || is_hostile || is_aggroed;
+        let (primary_action, primary_kind) = if attackable && allow_attack {
             (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
         } else if can_pickup {
             (Some("PICKUP".to_owned()), PrimaryActionKind::Pickup)
@@ -2370,8 +2374,6 @@ fn extract_view(
             (Some("HAMMER".to_owned()), PrimaryActionKind::Work)
         } else if is_container {
             (Some("RUMMAGE".to_owned()), PrimaryActionKind::Other)
-        } else if attackable {
-            (Some("ATTACK".to_owned()), PrimaryActionKind::Attack)
         } else {
             (None, PrimaryActionKind::None)
         };
@@ -2430,7 +2432,7 @@ fn extract_view(
             primary_action,
             primary_kind,
             secondary_action,
-            is_designated_target: designated_targets.contains(&g),
+            is_designated_target,
         };
         let tier = ZeroCheatView::entity_priority_tier(&snap);
         ranked_entities.push((
@@ -8282,7 +8284,7 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             guids[8], guids[9], guids[10], guids[11], guids[12], guids[13],
         );
 
-        let view = extract_native_zero_cheat_view(
+        let view_undesignated = extract_native_zero_cheat_view(
             sim,
             pg,
             None,
@@ -8290,7 +8292,7 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             TaskConditioning::default(),
         )
         .unwrap();
-        crate::zero_cheat::validate_native_masks(&view).unwrap();
+        crate::zero_cheat::validate_native_masks(&view_undesignated).unwrap();
 
         fn by_guid(v: &ZeroCheatView, g: u32) -> (usize, &ClientEntitySnap) {
             v.entities
@@ -8300,7 +8302,28 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
                 .unwrap_or_else(|| panic!("expected entity guid {g} in view"))
         }
 
-        // Non-pickupable living insects: not inventoryitem, primary action is ATTACK.
+        // Undesignated passive living insects: never inventoryitem and never expose ATTACK.
+        for (label, g) in [("passive bee", bee_guid), ("passive butterfly", bfly_guid)] {
+            let (_, ent) = by_guid(&view_undesignated, g);
+            assert!(!ent.is_inventoryitem, "{label} must not set is_inventoryitem");
+            assert_eq!(ent.primary_action, None, "{label} must not expose ATTACK without designation");
+        }
+
+        // When designated, non-pickupable living insects advertise ATTACK (not PICKUP).
+        let designated = [Guid(bee_guid), Guid(bfly_guid), Guid(flying_bee_guid)];
+        let view = extract_native_actor_view_with_targets(
+            sim,
+            pg,
+            0,
+            TaskConditioning {
+                mode: TaskMode::TargetMobs,
+                waypoint: None,
+            },
+            &designated,
+        )
+        .unwrap();
+        crate::zero_cheat::validate_native_masks(&view).unwrap();
+
         let (_, bee) = by_guid(&view, bee_guid);
         assert!(!bee.is_inventoryitem, "living bee must not set is_inventoryitem");
         assert_eq!(bee.primary_action.as_deref(), Some("ATTACK"));
@@ -8331,18 +8354,21 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             assert_eq!(ent.primary_action.as_deref(), expect_action, "{label}: primary_action");
         }
 
-        // Removing `flight` from a visible non-pickupable combat entity unlocks ATTACK (F-001).
+        // Removing `flight` from a visible designated non-pickupable combat entity unlocks ATTACK (F-001).
         sim.host()
             .lua()
             .load(format!("Ents[{flying_bee_guid}]:RemoveTag('flight')"))
             .exec()
             .unwrap();
-        let view_landed = extract_native_zero_cheat_view(
+        let view_landed = extract_native_actor_view_with_targets(
             sim,
             pg,
-            None,
             0,
-            TaskConditioning::default(),
+            TaskConditioning {
+                mode: TaskMode::TargetMobs,
+                waypoint: None,
+            },
+            &designated,
         )
         .unwrap();
         let (_, landed_bee) = by_guid(&view_landed, flying_bee_guid);
@@ -8379,13 +8405,16 @@ return {{ meta=tablefunctions["meta_fn"](), map=tablefunctions["map_fn"]() }}
             .unwrap();
         assert!(bfly_hit && bfly_dead, "Wilson ATTACK must hit and kill butterfly (hit={bfly_hit}, dead={bfly_dead})");
 
-        // Execute WORLD_PRIMARY against the autumn bee and verify Wilson-attributed damage vs pre-RPC HP.
-        let view2 = extract_native_zero_cheat_view(
+        // Execute WORLD_PRIMARY against the designated autumn bee and verify Wilson-attributed damage vs pre-RPC HP.
+        let view2 = extract_native_actor_view_with_targets(
             sim,
             pg,
-            None,
             0,
-            TaskConditioning::default(),
+            TaskConditioning {
+                mode: TaskMode::TargetMobs,
+                waypoint: None,
+            },
+            &designated,
         )
         .unwrap();
         let (bee_slot2, bee2) = by_guid(&view2, bee_guid);

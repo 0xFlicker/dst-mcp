@@ -144,7 +144,9 @@ def _summarize(episodes):
 
 
 def build_report(episodes, census, standoff, *, spec, worst_k=3, label="validation",
-                 illegal=0, takeovers=0, nonfinite=0, backend="SimPool"):
+                 illegal=0, takeovers=0, nonfinite=0, backend="SimPool",
+                 split="validation_seeds", locked_test=False, locked_test_rerun=False,
+                 arena_bank_name=None):
     if not episodes or worst_k < 1:
         raise ValueError("report requires episodes and positive worst_k")
     overall = _summarize(episodes)
@@ -169,19 +171,34 @@ def build_report(episodes, census, standoff, *, spec, worst_k=3, label="validati
         ))[:worst_k]
     passed = (health and not buried and not spammed and standoff["passed"] == standoff["total"] == 32
               and all(t["passed"] for t in tiers.values()))
-    return dict(label=label, backend=backend, split="validation_seeds", deterministic=True,
-                schema_version=SCHEMA_VERSION, obs_spec=list(spec), health_pass=health,
-                overall=overall, verb_census=verbs, buried_verbs=buried, spammed_verbs=spammed,
-                tiers=tiers, standoff=standoff, worst_episodes=worst, episodes=episodes,
-                passed=passed, exported_replays=[e["telemetry"] for e in episodes if e.get("telemetry")])
+    report = dict(label=label, backend=backend, split=split, locked_test=bool(locked_test),
+                  deterministic=True,
+                  schema_version=SCHEMA_VERSION, obs_spec=list(spec), health_pass=health,
+                  overall=overall, verb_census=verbs, buried_verbs=buried, spammed_verbs=spammed,
+                  tiers=tiers, standoff=standoff, worst_episodes=worst, episodes=episodes,
+                  passed=passed, exported_replays=[e["telemetry"] for e in episodes if e.get("telemetry")])
+    if locked_test:
+        report["locked_test_rerun"] = bool(locked_test_rerun)
+        report["locked_test_one_shot"] = not bool(locked_test_rerun)
+    if arena_bank_name is not None:
+        report["arena_bank_name"] = str(arena_bank_name)
+    return report
 
 
 def format_behavior_runner_report(report):
     o = report["overall"]
     def badge(ok):
         return "PASS" if ok else "FAIL"
+    if report.get("locked_test") or report.get("split") == "locked_test":
+        split_desc = (
+            "LOCKED TEST (AUTHORIZED RERUN)"
+            if report.get("locked_test_rerun")
+            else "ONE-SHOT LOCKED TEST"
+        )
+    else:
+        split_desc = "deterministic held-out seeds"
     lines = [
-        f"Behavior Runner • {report['label']} • {report['backend']} • deterministic held-out seeds",
+        f"Behavior Runner • {report['label']} • {report['backend']} • {split_desc}",
         f"[Table 1] Execution health & ABI lock [{badge(report['health_pass'])}]",
         f"  {report['schema_version']} {tuple(report['obs_spec'])} • 52 B spec • 4 B action",
         f"  Episodes {o['n']} | Steps {o['steps']} | Action OK {o['action_ok_rate']:.2%} | "

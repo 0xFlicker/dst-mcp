@@ -244,11 +244,12 @@ test('paired progressionOperation verifies living restored survivor after restar
   };
 
   let stopped = false;
+  let stopArgs = null;
   let joined = false;
   let reads = 0;
   const client = {
-    async callTool({ name }) {
-      if (name === 'dst_stop') { stopped = true; return { structuredContent: { id: 'stop-1' } }; }
+    async callTool({ name, arguments: args }) {
+      if (name === 'dst_stop') { stopped = true; stopArgs = args; return { structuredContent: { id: 'stop-1' } }; }
       if (name === 'dst_action_status') return { structuredContent: { action: { status: 'succeeded' } } };
       if (name === 'dst_join') { joined = true; return { structuredContent: { id: 'join-1' } }; }
       if (name === 'dst_observe') {
@@ -270,12 +271,154 @@ test('paired progressionOperation verifies living restored survivor after restar
     },
   });
   assert.equal(stopped, true);
+  assert.deepEqual(stopArgs, { expected_session: 'old-sess' });
   assert.equal(joined, true);
   assert.equal(out.result.verified.shard, 'Caves');
   assert.equal(out.result.verified.session, 'new-sess');
   assert.equal(out.result.is_restored, true);
   assert.equal(out.result.parent_checkpoint, cp.checkpoint_id);
   await restarted.shutdown();
+
+  // Paired rollback must refuse to stop an unrelated client world.
+  let foreignStopped = false;
+  const foreignClient = {
+    async callTool({ name }) {
+      if (name === 'dst_stop') { foreignStopped = true; return { structuredContent: { id: 'bad-stop' } }; }
+      if (name === 'dst_observe') {
+        return {
+          structuredContent: {
+            connected: true, session: 'foreign-sess', lifecycle: 'in_game',
+            observation: {
+              world: { id: 'personal-world', shard: 'surface', day: 99, phase: 'day' },
+              native_rl: { active: true },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+  };
+  await assert.rejects(
+    progressionOperation(cluster, { id: 'rb-foreign', op: 'rollback', checkpoint: 'ag_contact' }, { client: foreignClient }),
+    /does not belong to the selected paired checkpoint/,
+  );
+  assert.equal(foreignStopped, false, 'rollback must not call dst_stop on an unrelated world');
+
+  // Paired rollback must fail closed if a checkpoint lacks shard world IDs while an in-game client is connected.
+  const noMetaCluster = makeFakePairedCluster(storageRoot, clusterPath, { day: 6 }).cluster;
+  await noMetaCluster.ready;
+  const emptyCp = await noMetaCluster.request({ id: 'cp-nometa', op: 'checkpoint', label: 'no_world_ids' });
+  const cpManifestPath = join(storageRoot, 'paired-checkpoints', emptyCp.checkpoint_id, 'checkpoint.json');
+  const cpManifest = JSON.parse(await readFile(cpManifestPath, 'utf8'));
+  cpManifest.shards.Master.world_id = null;
+  cpManifest.shards.Caves.world_id = null;
+  await writeFile(cpManifestPath, JSON.stringify(cpManifest, null, 2));
+  await assert.rejects(
+    progressionOperation(noMetaCluster, { id: 'rb-nometa', op: 'rollback', checkpoint: emptyCp.checkpoint_id }, { client: foreignClient }),
+    /does not belong to the selected paired checkpoint/,
+  );
+  assert.equal(foreignStopped, false, 'rollback must fail closed when checkpoint lacks shard world IDs');
+
+  // Paired rollback must refuse to proceed while startup/play automation is armed at frontend/character_select.
+  const startupClient = {
+    async callTool({ name }) {
+      if (name === 'dst_observe') {
+        return {
+          structuredContent: {
+            connected: true, session: 'menu-sess', lifecycle: 'frontend',
+            active_play: { id: 'play-startup', status: 'running' },
+            observation: {},
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+  };
+  await assert.rejects(
+    progressionOperation(cluster, { id: 'rb-startup-armed', op: 'rollback', checkpoint: 'ag_contact' }, { client: startupClient }),
+    /Active bridge automation, startup, or client encounter/,
+  );
+
+  // Paired rollback must also refuse while disconnected/stale observation still shows an active client encounter.
+  const detachedEncounterClient = {
+    async callTool({ name }) {
+      if (name === 'dst_observe') {
+        return {
+          structuredContent: {
+            connected: false, session: 'stale-sess', lifecycle: 'in_game',
+            observation: {
+              world: { id: 'c-world', shard: 'caves', day: 6, phase: 'day' },
+              native_rl: { active: true },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+  };
+  await assert.rejects(
+    progressionOperation(cluster, { id: 'rb-detached-enc', op: 'rollback', checkpoint: 'ag_contact' }, { client: detachedEncounterClient }),
+    /Active bridge automation, startup, or client encounter/,
+  );
+
+  // Armed native_rl_mode (pending activation or ambush_armed guard between encounters) must also trigger scoped stop or refuse rollback when disconnected.
+  const armedGuardDisconnectedClient = {
+    async callTool({ name }) {
+      if (name === 'dst_observe') {
+        return {
+          structuredContent: {
+            connected: false, session: 'stale-sess', lifecycle: 'in_game',
+            native_rl_mode: { active: false, ambush_armed: true },
+            observation: { world: { id: 'c-world', shard: 'caves', day: 6, phase: 'day' } },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+  };
+  await assert.rejects(
+    progressionOperation(cluster, { id: 'rb-armed-guard', op: 'rollback', checkpoint: 'ag_contact' }, { client: armedGuardDisconnectedClient }),
+    /Active bridge automation, startup, or client encounter/,
+  );
+
+  // Paired rollback must require raw observation (no fallback to terse summary that omits native_rl fields).
+  const rawFailClient = {
+    async callTool({ name, arguments: args }) {
+      if (name === 'dst_observe' && args?.raw === true) {
+        return { isError: true, structuredContent: { error: 'raw_observe_unavailable' } };
+      }
+      throw new Error(`Unexpected fallback tool call ${name} ${JSON.stringify(args)}`);
+    },
+  };
+  await assert.rejects(
+    progressionOperation(cluster, { id: 'rb-raw-required', op: 'rollback', checkpoint: 'ag_contact' }, { client: rawFailClient }),
+    /raw_observe_unavailable/,
+  );
+
+  // Retained local defense ownership (autonomy.keep_defense / local_control.armed / owner_id after cave walk)
+  // must also be blocked when disconnected instead of slipping past rollback checks.
+  const retainedDefenseClient = {
+    async callTool({ name }) {
+      if (name === 'dst_observe') {
+        return {
+          structuredContent: {
+            connected: false, session: 'stale-sess', lifecycle: 'in_game',
+            autonomy: { keep_defense: true, owner_id: 'cave-walk-owner' },
+            observation: {
+              world: { id: 'c-world', shard: 'caves', day: 6, phase: 'day' },
+              local_control: { armed: true, owner_id: 'cave-walk-owner', encounter: null },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+  };
+  await assert.rejects(
+    progressionOperation(cluster, { id: 'rb-retained-defense', op: 'rollback', checkpoint: 'ag_contact' }, { client: retainedDefenseClient }),
+    /Active bridge automation, startup, or client encounter/,
+  );
+  await noMetaCluster.shutdown();
 
   // Direct unit checks on verifyPairedRestoration safety rejections.
   const native = {

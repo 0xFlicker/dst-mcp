@@ -161,14 +161,21 @@ end
 local rows, visible = {}, {}
 return function(s, ids, n)
     local p, g = s.player, s.player.components
-    local hp, maxhp, hidden, nearest, urgent = 0,0,0,0,0
+    local hp, maxhp, goal_hp, goal_maxhp, hidden, nearest, urgent = 0,0,0,0,0,0,0
     for k in pairs(visible) do visible[k] = nil end
     for i = 1, n do visible[ids[i]] = true end
     for _,m in ipairs(s.mobs) do
         local e = m.ent
         maxhp = maxhp + m.maxhp
+        if m.goal then
+            goal_maxhp = goal_maxhp + m.maxhp
+        end
         if not m.dead and e:IsValid() and e.components.health then
-            hp = hp + e.components.health.currenthealth
+            local cur_hp = e.components.health.currenthealth
+            hp = hp + cur_hp
+            if m.goal then
+                goal_hp = goal_hp + cur_hp
+            end
             if not visible[e.GUID] then
                 local dist = math.sqrt(e:GetDistanceSqToInst(p))
                 if hidden == 0 or dist < nearest then nearest = dist end
@@ -185,11 +192,12 @@ return function(s, ids, n)
     s.last_grue = left
     local impact = p.sg and p.sg.currentstate and p.sg.currentstate.name == "attack"
         and math.max(0, 8/30 - p.sg:GetTimeInState()) or 0
+    local tracked_hp_frac = goal_maxhp > 0 and (goal_hp / goal_maxhp) or (maxhp > 0 and (hp / maxhp) or 0)
     local globals = {
         math.max(0, s.charlie_target-left), s.charlie_target,
         g.health.currenthealth/g.health.maxhealth,
         g.hunger.current/g.hunger.max, g.sanity.current/g.sanity.max,
-        g.combat:GetCooldown(), impact, s.pending, maxhp>0 and hp/maxhp or 0, hidden, nearest, urgent
+        g.combat:GetCooldown(), impact, s.pending, tracked_hp_frac, hidden, nearest, urgent
     }
     for i = 1,n do
         local id = ids[i]

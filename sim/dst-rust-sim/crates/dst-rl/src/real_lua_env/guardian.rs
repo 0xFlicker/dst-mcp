@@ -15,6 +15,8 @@ pub(super) const ARCHETYPE: u8 = 15;
 pub(super) struct Bank {
     schema: String,
     split: String,
+    #[serde(default)]
+    sealed: bool,
     rooms: Vec<Room>,
 }
 
@@ -47,19 +49,35 @@ struct Object {
 }
 
 impl Bank {
-    pub(super) fn open(path: &Path) -> Result<Self, RlError> {
+    pub(super) fn open(path: &Path, allow_locked_test_eval: bool) -> Result<Self, RlError> {
         let bytes = std::fs::read(path).map_err(|e| RlError::io(path, e))?;
         let bank: Self = serde_json::from_slice(&bytes).map_err(|e| {
             RlError::Pool(format!(
                 "expected a worldgen Guardian bank from map_model.guardian_arenas: {e}"
             ))
         })?;
+        let is_locked = bank.split == "test"
+            || bank.sealed
+            || path
+                .file_stem()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.eq_ignore_ascii_case("test"))
+            || path.components().any(|c| {
+                c.as_os_str()
+                    .to_str()
+                    .is_some_and(|s| s.eq_ignore_ascii_case("sealed"))
+            });
+        if is_locked && !allow_locked_test_eval {
+            return Err(RlError::Pool(
+                "locked or sealed Guardian test bank requires allow_locked_test_eval".into(),
+            ));
+        }
         if bank.schema != "dst_guardian_rooms_v2"
-            || !matches!(bank.split.as_str(), "train" | "val")
+            || !matches!(bank.split.as_str(), "train" | "val" | "test")
             || bank.rooms.is_empty()
         {
             return Err(RlError::Pool(
-                "expected a nonempty train or val Guardian bank".into(),
+                "expected a nonempty train, val, or test Guardian bank".into(),
             ));
         }
         let mut seen = HashSet::new();
@@ -239,6 +257,7 @@ pub(super) fn test_bank() -> Bank {
     Bank {
         schema: "dst_guardian_rooms_v2".into(),
         split: "train".into(),
+        sealed: false,
         rooms: vec![Room {
             id: "a".repeat(64),
             tiles,

@@ -16,9 +16,11 @@ import sys
 import time
 import warnings
 from collections import defaultdict
+from collections.abc import Mapping
 from contextlib import nullcontext
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
+from types import MappingProxyType
 
 import numpy as np
 import torch
@@ -26,12 +28,57 @@ import torch.nn.functional as F
 
 from . import ENT_END, ENT_FEAT, IDS, INV_END, MASKS, OBS, PRIV_OBS
 from .behavior_runner import format_behavior_runner_report
-from .env import DstNativePool, MultiScenarioPool, SCENARIOS, stage_scenarios
+from .env import (DstNativePool, MultiScenarioPool, SCENARIOS, is_locked_bank_path,
+                  is_resolved_sealed_path, is_verified_locked_test_bank_bytes, stage_scenarios)
 from .eval import (SIM_HORIZON, VAL_SEED_MIN, _build_eval_actor_fn, client_tensors, decode_terminal_outcome,
                    effective_ticks_per_step, episode_outcome, evaluate_policy, read_step_charlie_hits,
                    resolve_effective_shard, scenario_configs, validation_configs, write_report)
 from .model import (DstNativeV1ActorCritic, ModelConfig, _read_checkpoint, configure_torch_fast, load_checkpoint,
                     make_adam_fast, make_autocast, resolve_device, save_checkpoint)
+
+
+def _freeze_option_value(value):
+    if isinstance(value, Mapping):
+        return MappingProxyType({k: _freeze_option_value(v) for k, v in value.items()})
+    if isinstance(value, (list, tuple)):
+        return tuple(_freeze_option_value(v) for v in value)
+    return value
+
+
+def _thaw_option_value(value):
+    if isinstance(value, Mapping):
+        return {k: _thaw_option_value(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_thaw_option_value(v) for v in value]
+    return value
+
+
+def _validate_training_pool_options(pool_options: Mapping | None, eval_pool_options: Mapping | None) -> None:
+    for label, opts in (("pool_options", pool_options), ("eval_pool_options", eval_pool_options)):
+        if not opts:
+            continue
+        if opts.get("allow_locked_test_eval"):
+            raise ValueError(f"{label} must never set allow_locked_test_eval during training")
+        raw_bank = opts.get("arena_bank_path")
+        if raw_bank:
+            bank_path = Path(raw_bank).expanduser()
+            if is_locked_bank_path(bank_path):
+                raise ValueError(f"{label} must never reference locked or sealed bank {raw_bank!r}")
+            try:
+                resolved = bank_path.resolve()
+            except OSError:
+                resolved = bank_path
+            if is_locked_bank_path(resolved):
+                raise ValueError(f"{label} must never reference locked or sealed bank {raw_bank!r}")
+            if resolved.is_file():
+                try:
+                    raw_bytes = resolved.read_bytes()
+                except OSError:
+                    raw_bytes = b""
+                if raw_bytes and is_verified_locked_test_bank_bytes(
+                    raw_bytes, resolved_sealed=is_resolved_sealed_path(resolved),
+                ):
+                    raise ValueError(f"{label} must never reference locked or sealed bank {raw_bank!r}")
 
 
 @dataclass(frozen=True)
@@ -98,8 +145,11 @@ class PPOConfig:
                 raise ValueError(f"{key} must be a non-negative integer or None, got {val!r}")
         if self.eval_max_lanes is not None and (type(self.eval_max_lanes) is not int or self.eval_max_lanes < 1):
             raise ValueError("eval_max_lanes must be a positive integer")
+        object.__setattr__(self, "pool_options", _freeze_option_value(self.pool_options))
+        object.__setattr__(self, "eval_pool_options", _freeze_option_value(self.eval_pool_options))
         effective_shard = resolve_effective_shard(self.shard, self.pool_options)
         resolve_effective_shard(effective_shard, self.eval_pool_options)
+        _validate_training_pool_options(self.pool_options, self.eval_pool_options)
         for key in ("num_envs", "total_steps", "rollout_len", "bptt_len", "ppo_epochs",
                     "num_minibatches", "grad_accum_steps", "eval_every", "eval_episodes", "eval_steps"):
             if key == "eval_steps" and self.eval_steps is None:
@@ -217,7 +267,7 @@ def compute_gae(rewards, dones, values, next_value, gamma=0.995, gae_lambda=0.95
 
 def _make_pool(cfg):
     configs = scenario_configs(cfg.shard, cfg.num_envs, cfg.seed, cfg.real_lua,
-                               cfg.pool_options, training=True)
+                               _thaw_option_value(cfg.pool_options), training=True)
     return MultiScenarioPool.from_configs(configs, cfg.lib_path)
 
 
@@ -684,15 +734,16 @@ def resolve_zero_charlie_best(real_lua: bool, require_zero_charlie: bool | None)
 
 def _eval_suite_signature(cfg: PPOConfig, effective_shard: str) -> dict:
     """Canonical JSON-serializable identity of the validation suite executed by evaluate_policy."""
-    ticks = effective_ticks_per_step(cfg.eval_pool_options)
-    normalized = dict(cfg.eval_pool_options or {}, ticks_per_step=ticks)
-    eval_shard = resolve_effective_shard(effective_shard, cfg.eval_pool_options)
+    eval_opts = _thaw_option_value(cfg.eval_pool_options)
+    ticks = effective_ticks_per_step(eval_opts)
+    normalized = dict(eval_opts or {}, ticks_per_step=ticks)
+    eval_shard = resolve_effective_shard(effective_shard, eval_opts)
     configs = validation_configs(
         effective_shard,
         cfg.eval_episodes,
         VAL_SEED_MIN,
         cfg.real_lua,
-        normalized if cfg.eval_pool_options or cfg.real_lua else None,
+        normalized if eval_opts or cfg.real_lua else None,
     )
     horizon = normalized.get("max_episode_steps")
     max_steps = cfg.eval_steps
@@ -1060,6 +1111,15 @@ def ppo_update(model, rollout, actor_opt, critic_opt, cfg, progress, bf16, *,
 
 
 def _train(cfg, pool):
+    _validate_training_pool_options(cfg.pool_options, cfg.eval_pool_options)
+    if not isinstance(cfg.pool_options, (type(None), MappingProxyType)) or not isinstance(
+        cfg.eval_pool_options, (type(None), MappingProxyType)
+    ):
+        cfg = replace(
+            cfg,
+            pool_options=_freeze_option_value(cfg.pool_options),
+            eval_pool_options=_freeze_option_value(cfg.eval_pool_options),
+        )
     effective_shard = resolve_effective_shard(cfg.shard, cfg.pool_options)
     if pool.num_envs != cfg.num_envs:
         raise ValueError("pool and PPO num_envs disagree")
@@ -1143,8 +1203,9 @@ def _train(cfg, pool):
         saved_state = saved["training_state"]
         best = saved_state.get("best_score")
         opts = cfg.eval_pool_options or {}
-        guardian = (cfg.real_lua and opts.get("enable_priv_obs")
-                    and set(opts.get("scenario_mix") or ()) == {"ancient_guardian"})
+        eval_names = opts.get("lane_scenarios") or opts.get("scenario_mix") or ()
+        guardian = (cfg.real_lua and bool(opts.get("enable_priv_obs"))
+                    and set(eval_names) == {"ancient_guardian"})
         if (saved_state.get("shard") != effective_shard
                 or best is None
                 or len(best) != (13 if guardian else 12)):
@@ -1243,7 +1304,8 @@ def _train(cfg, pool):
             print(f"[train_monitor] parent snapshot failed ({exc}); falling back to synchronous digest", file=_sys.stderr)
             parent_sha_override = sha256_file(parent_path, use_cache=False)
             pinned_parent = None
-    mix_names = (cfg.pool_options or {}).get("scenario_mix") or ()
+    pool_opts = cfg.pool_options or {}
+    mix_names = pool_opts.get("lane_scenarios") or pool_opts.get("scenario_mix") or ()
     stage_label = classify_stage(explicit_stage=cfg.stage, scenario_names=mix_names, run_name=out.name)
     reporter = TrainingReporter.from_env(
         tracker_url=cfg.tracker_url,
@@ -1271,8 +1333,8 @@ def _train(cfg, pool):
             "actor_lr_ramp_updates": cfg.actor_lr_ramp_updates,
             **{f"model.{k}": v for k, v in asdict(cfg.model).items()},
         },
-        pool_options=cfg.pool_options,
-        eval_pool_options=cfg.eval_pool_options,
+        pool_options=_thaw_option_value(cfg.pool_options),
+        eval_pool_options=_thaw_option_value(cfg.eval_pool_options),
         start_step=steps,
         start_update=update,
         parent_checkpoint=pinned_parent,
@@ -1331,7 +1393,8 @@ def _train(cfg, pool):
                         lib_path=cfg.lib_path,
                         telemetry_dir=(eval_dir if cfg.eval_telemetry else None),
                         checkpoint_step=steps,
-                        label=f"step {steps}", real_lua=cfg.real_lua, pool_options=cfg.eval_pool_options,
+                        label=f"step {steps}", real_lua=cfg.real_lua,
+                        pool_options=_thaw_option_value(cfg.eval_pool_options),
                         actor_fn=eval_actor_fn, cudagraphs=(eval_actor_fn is not None))
                     post_eval_suite = _eval_suite_signature(cfg, effective_shard)
                     write_report(report, eval_dir / "report.json")
@@ -1417,8 +1480,14 @@ def _train(cfg, pool):
 
 def train_ppo(config: PPOConfig, pool: DstNativePool | MultiScenarioPool | None = None):
     """A supplied pool belongs to the caller. Resume restores learning state at new episode boundaries."""
-    with _make_pool(config) if pool is None else nullcontext(pool) as env:
-        return _train(config, env)
+    _validate_training_pool_options(config.pool_options, config.eval_pool_options)
+    frozen_cfg = replace(
+        config,
+        pool_options=_freeze_option_value(config.pool_options),
+        eval_pool_options=_freeze_option_value(config.eval_pool_options),
+    )
+    with _make_pool(frozen_cfg) if pool is None else nullcontext(pool) as env:
+        return _train(frozen_cfg, env)
 
 
 def main(argv=None):

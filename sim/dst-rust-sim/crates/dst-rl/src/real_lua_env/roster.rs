@@ -1441,18 +1441,18 @@ impl EpisodePlan {
                 tier = KitTier::T5Endgame;
                 let rules = &inventory_config().rules;
                 if rng.gen_bool(rules.ag_low_sanity_prob) {
-                    // Half arrive genuinely insane (<= 15% -> crawlinghorror/terrorbeak),
-                    // half arrive low-sanity in the Ruins (15-48% -> crawlingnightmare/nightmarebeak).
+                    // Half arrive already insane (<= 15% -> crawlinghorror/terrorbeak),
+                    // half arrive near-insane (16-28%, pushed below 15% by AG's insanity aura).
                     plan.sanity = if rng.gen_bool(0.50) {
                         rand_range(rng, rules.ag_low_sanity_min, 28.0_f32.min(rules.ag_low_sanity_max))
                     } else {
-                        rand_range(rng, 32.0_f32.max(rules.ag_low_sanity_min), rules.ag_low_sanity_max)
+                        rand_range(rng, 32.0_f32.max(rules.ag_low_sanity_min), 56.0_f32.min(rules.ag_low_sanity_max))
                     };
                     plan.ag_shadow_spawns = true;
                 } else {
                     plan.sanity =
                         rand_range(rng, rules.ag_high_sanity_min, rules.ag_high_sanity_max);
-                    plan.ag_shadow_spawns = false;
+                    plan.ag_shadow_spawns = true;
                 }
                 // The boss and room props share the worldgen spawner's coordinate frame.
             }

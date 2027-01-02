@@ -1203,25 +1203,30 @@ function M.bind(ctx)
                     local _, ent_accepts_fuel = collect_fuel_tags(ent)
                     local _, ent_repair_dst = collect_repair_tags(ent)
 
+                    local designated = is_designated_guid(guid)
                     local protected = is_policy_protected(ent)
+                    local policy_hostile = (not protected) and (mob_disposition(ent) == "hostile")
                     if protected then
                         is_hostile = false
                         is_aggroed = false
+                    elseif policy_hostile then
+                        is_hostile = true
                     end
+                    local allow_attack = not protected and (designated or is_hostile or is_aggroed)
                     local primary_action, secondary_action = nil, nil
                     local pos_v = type(G.Vector3) == "function" and G.Vector3(ex, ey, ez) or {x = ex, y = ey, z = ez}
                     if picker and picker.GetLeftClickActions then
                         local lacts = safe_call(picker.GetLeftClickActions, picker, pos_v, ent)
                         if type(lacts) == "table" and lacts[1] and lacts[1].action and lacts[1].action.id then
                             local aid = lacts[1].action.id
-                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and not (protected and aid == "ATTACK") then primary_action = aid end
+                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and not (aid == "ATTACK" and not allow_attack) then primary_action = aid end
                         end
                     end
                     if picker and picker.GetRightClickActions then
                         local racts = safe_call(picker.GetRightClickActions, picker, pos_v, ent)
                         if type(racts) == "table" and racts[1] and racts[1].action and racts[1].action.id then
                             local aid = racts[1].action.id
-                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and aid ~= primary_action and not (protected and aid == "ATTACK") then
+                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and aid ~= primary_action and not (aid == "ATTACK" and not allow_attack) then
                                 secondary_action = aid
                             end
                         end
@@ -1229,7 +1234,7 @@ function M.bind(ctx)
                     if not primary_action then
                         local attackable = has_combat and not is_dead and not protected and not has_tag(ent, "noattack")
                             and not has_tag(ent, "notarget") and not has_tag(ent, "invisible")
-                        if attackable and (is_hostile or is_aggroed) then
+                        if attackable and allow_attack then
                             primary_action = "ATTACK"
                         elseif is_inventoryitem and not is_structure then
                             primary_action = "PICKUP"
@@ -1245,8 +1250,6 @@ function M.bind(ctx)
                             primary_action = "HAMMER"
                         elseif is_container then
                             primary_action = "RUMMAGE"
-                        elseif attackable then
-                            primary_action = "ATTACK"
                         end
                     end
 
@@ -1431,6 +1434,38 @@ function M.bind(ctx)
         local verb = tonumber(d.verb) or 0
         local move_active = d.move_active == true
         local move_dir = tonumber(d.move_dir) or 0
+        local ents = G.Ents or {}
+        local act_code = type(d.action_code) == "string" and d.action_code or nil
+        local act_obj = act_code and G.ACTIONS[act_code] or nil
+
+        local function is_attack_target_eligible(target)
+            if is_policy_protected(target) then return false end
+            if is_designated_guid(target.GUID) then return true end
+            if mob_disposition(target) == "hostile" then return true end
+            if has_tag(target, "hostile") or has_tag(target, "monster") or has_tag(target, "epic") then
+                return true
+            end
+            if has_tag(target, "_combat") then
+                local crep = target.replica and target.replica.combat
+                if crep and crep.GetTarget and safe_call(crep.GetTarget, crep) == player then
+                    return true
+                end
+            end
+            return false
+        end
+
+        -- Validate attack eligibility BEFORE changing movement so a stale rejected attack
+        -- response (e.g. target de-aggroed or lost designation) never stops Wilson's walk.
+        local world_target = nil
+        if verb == 1 or verb == 2 then
+            world_target = d.target_guid and ents[tonumber(d.target_guid)] or nil
+            if act_code == "ATTACK" then
+                if not (world_target and world_target:IsValid() and world_target.Transform and act_obj)
+                    or not is_attack_target_eligible(world_target) then
+                    return
+                end
+            end
+        end
 
         if move_active then
             if move_dir ~= 0 then
@@ -1453,16 +1488,9 @@ function M.bind(ctx)
             end
         end
 
-        local ents = G.Ents or {}
-        local act_code = type(d.action_code) == "string" and d.action_code or nil
-        local act_obj = act_code and G.ACTIONS[act_code] or nil
-
         if verb == 1 then -- WORLD_PRIMARY
-            local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
+            local target = world_target
             if target and target:IsValid() and target.Transform and act_obj then
-                if act_code == "ATTACK" and is_policy_protected(target) then
-                    return
-                end
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
                 local mod = (act_code == "ATTACK") and 2 or 0
@@ -1473,11 +1501,8 @@ function M.bind(ctx)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             end
         elseif verb == 2 then -- WORLD_SECONDARY
-            local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
+            local target = world_target
             if target and target:IsValid() and target.Transform and act_obj then
-                if act_code == "ATTACK" and is_policy_protected(target) then
-                    return
-                end
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
                 G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, target, nil, true, 0, act_obj.canforce, act_obj.mod_name, nil, false)
@@ -1550,12 +1575,7 @@ function M.bind(ctx)
             local num_id = tonumber(tid)
             local ent = num_id and ents[num_id] or nil
             if ent and ent:IsValid() then
-                local anim = ""
-                if ent.AnimState and ent.AnimState.IsCurrentAnimation
-                    and safe_call(ent.AnimState.IsCurrentAnimation, ent.AnimState, "death") == true then
-                    anim = "death"
-                end
-                if has_tag(ent, "isdead") or has_tag(ent, "corpse") or anim == "death" then
+                if has_tag(ent, "isdead") or has_tag(ent, "corpse") then
                     seen_dead[key] = true
                     dead_n = dead_n + 1
                     confirmed_dead[#confirmed_dead + 1] = key
@@ -1599,10 +1619,36 @@ function M.bind(ctx)
         }
     end
 
+    local function remember_completed_bridge_activation(act_id, receipt)
+        if type(act_id) ~= "string" or #act_id == 0 then return end
+        native_rl.completed_bridge_receipt = receipt
+        native_rl.completed_bridge_ids = native_rl.completed_bridge_ids or {}
+        native_rl.completed_bridge_order = native_rl.completed_bridge_order or {}
+        if not native_rl.completed_bridge_ids[act_id] then
+            native_rl.completed_bridge_ids[act_id] = true
+            native_rl.completed_bridge_order[#native_rl.completed_bridge_order + 1] = act_id
+            while #native_rl.completed_bridge_order > 16 do
+                local oldest = table.remove(native_rl.completed_bridge_order, 1)
+                if oldest then native_rl.completed_bridge_ids[oldest] = nil end
+            end
+        end
+    end
+
     local function stop_native_rl(reason)
         local was_active = native_rl.active == true
+        local prev_origin = native_rl.origin
         local had_motion = (tonumber(native_rl.last_move) or 0) ~= 0
         local job_id = native_rl.job_id
+        local lc = lifecycle()
+        local hp = nil
+        if G.ThePlayer and G.ThePlayer:IsValid() and G.ThePlayer.replica and G.ThePlayer.replica.health and G.ThePlayer.replica.health.GetCurrent then
+            hp = safe_call(G.ThePlayer.replica.health.GetCurrent, G.ThePlayer.replica.health)
+        end
+        if lc == "ghost" or (type(hp) == "number" and hp <= 0) or reason == "Player has no health" then
+            reason = "player_dead"
+        elseif lc ~= "in_game" and reason ~= "revoked" and reason ~= "init_failed" then
+            reason = "lifecycle_" .. tostring(lc)
+        end
         native_rl.active = false
         native_rl.origin = nil
         native_rl.job_id = nil
@@ -1624,15 +1670,25 @@ function M.bind(ctx)
         if was_active then
             local receipt = build_receipt(reason)
             native_rl.last_receipt = receipt
+            if prev_origin == "bridge" then
+                remember_completed_bridge_activation(receipt.activation_id, receipt)
+            end
             if job_id and type(finish) == "function" then
                 local cur_act = type(get_active) == "function" and get_active() or nil
                 if cur_act and cur_act.id == job_id then
                     local ok_r = (reason == "threats_cleared" or reason == "targets_defeated")
-                    local st = ok_r and "succeeded" or (reason == "revoked" or reason == "stopped_by_agent" or reason == "interrupted_by_planner" or reason == "cancelled") and "cancelled" or "failed"
+                    local st = ok_r and "succeeded" or (reason == "revoked" or reason == "stopped_by_agent" or reason == "stopped_by_hud" or reason == "interrupted_by_planner" or reason == "cancelled") and "cancelled" or "failed"
                     pcall(finish, job_id, st, receipt, ok_r and nil or tostring(reason))
                 end
             end
         end
+    end
+
+    function native_rl.disarm_guard(reason)
+        native_rl.ambush_armed = false
+        native_rl.guard_stop_seq = (native_rl.guard_stop_seq or 0) + 1
+        native_rl.guard_stop_reason = reason or "stopped_by_hud"
+        native_rl.guard_suppressed_seq = native_rl.guard_stop_seq
     end
 
     function native_rl.stop(reason)
@@ -1646,7 +1702,7 @@ function M.bind(ctx)
             native_rl.revoked_status = "cancelled"
             native_rl.revoked_reason = msg
         end
-        native_rl.ambush_armed = false
+        native_rl.disarm_guard("revoked")
         stop_native_rl("revoked")
     end
 
@@ -1705,7 +1761,10 @@ function M.bind(ctx)
         local t_total, t_alive, t_dead, t_dead_ids = update_target_status()
         return {
             active = native_rl.active == true,
+            origin = native_rl.origin,
             ambush_armed = native_rl.ambush_armed == true,
+            guard_stop_seq = native_rl.guard_stop_seq or 0,
+            guard_stop_reason = native_rl.guard_stop_reason,
             backend = native_rl.backend or "lua",
             specialist = native_rl.last_rl_policy and native_rl.last_rl_policy.specialist or native_rl.specialist,
             url = native_rl.url,
@@ -1732,6 +1791,7 @@ function M.bind(ctx)
             last_error = native_rl.last_error,
             last_rl_policy = native_rl.last_rl_policy,
             last_receipt = native_rl.last_receipt,
+            completed_bridge_receipt = native_rl.completed_bridge_receipt,
         }
     end
 
@@ -1959,13 +2019,40 @@ function M.bind(ctx)
         end)
     end
 
-    local function fail_activation_init(act_id, reason)
+    local function fail_activation_init(act_id, reason, origin, req_backend, req_specialist, handoff_reason)
         native_rl.last_error = reason
         if act_id then
             native_rl.revoked_activation_id = act_id
             native_rl.revoked_status = "failed"
             native_rl.revoked_reason = reason
-            native_rl.last_receipt = build_receipt("init_failed", act_id)
+            native_rl.receipt_seq = (native_rl.receipt_seq or 0) + 1
+            local receipt = {
+                seq = native_rl.receipt_seq,
+                activation_id = act_id,
+                handoff_reason = handoff_reason or "init_failed",
+                steps = 0,
+                actions_dispatched = 0,
+                hits_taken = 0,
+                damage_taken = 0,
+                charlie_hits = nil,
+                charlie_telemetry_available = false,
+                targets_total = 0,
+                targets_alive = 0,
+                targets_defeated = 0,
+                targets_confirmed_dead = {},
+                dropped_lights = {},
+                duration_s = 0,
+                rtt_last_ms = nil,
+                rtt_max_ms = nil,
+                backend = req_backend or native_rl.backend or "lua",
+                specialist = req_specialist,
+                last_error = reason,
+                last_rl_policy = nil,
+            }
+            native_rl.last_receipt = receipt
+            if origin == nil or origin == "bridge" then
+                remember_completed_bridge_activation(act_id, receipt)
+            end
         end
     end
 
@@ -1973,11 +2060,41 @@ function M.bind(ctx)
         if type(cfg) ~= "table" then return end
         local want_active = cfg.active == true
         local act_id = type(cfg.activation_id) == "string" and cfg.activation_id or nil
+        local is_bridge_origin = (cfg.origin == nil or cfg.origin == "bridge")
+        -- Reject stale active messages BEFORE mutating ambush_armed or guard config so
+        -- delayed heartbeats for completed/revoked activations cannot undo manual takeover,
+        -- never let an in-flight bridge grant clobber an active HUD-owned encounter, and
+        -- honor idle-only grants (`require_idle = true`) against newly started ambushes.
+        if want_active and is_bridge_origin and native_rl.active
+            and (act_id == nil or act_id ~= native_rl.activation_id) then
+            if native_rl.origin == "hud" or cfg.require_idle == true then
+                return
+            end
+        end
+        if want_active and act_id then
+            if native_rl.revoked_activation_id == act_id then
+                return
+            end
+            if native_rl.completed_bridge_ids and native_rl.completed_bridge_ids[act_id] then
+                return
+            end
+            if type(native_rl.last_receipt) == "table" and native_rl.last_receipt.activation_id == act_id then
+                return
+            end
+        end
+        local ack_gs = tonumber(cfg.ack_guard_stop_seq) or 0
+        if native_rl.guard_suppressed_seq and ack_gs >= native_rl.guard_suppressed_seq then
+            native_rl.guard_suppressed_seq = nil
+        end
         if cfg.ambush_armed ~= nil then
-            native_rl.ambush_armed = cfg.ambush_armed == true
+            if cfg.ambush_armed == false then
+                native_rl.ambush_armed = false
+            elseif cfg.origin == "hud" or native_rl.guard_suppressed_seq == nil then
+                native_rl.ambush_armed = true
+            end
         end
         local req_backend = type(cfg.backend) == "string" and cfg.backend:lower() or nil
-        if cfg.origin == nil or cfg.origin == "bridge" then
+        if is_bridge_origin then
             if req_backend == "lua" then
                 native_rl.guard_backend = "lua"
             elseif req_backend == "http" or req_backend == "cuda" or req_backend == "rl" then
@@ -1993,11 +2110,16 @@ function M.bind(ctx)
         end
         if not want_active then
             if native_rl.active and (native_rl.origin == "bridge" or cfg.force_stop == true) then
-                stop_native_rl("disarmed_by_bridge")
+                local reason = (lifecycle() == "in_game" and not is_lag_comp_confirmed_off(G.ThePlayer))
+                    and "lag_compensation_not_confirmed_off"
+                    or "disarmed_by_bridge"
+                stop_native_rl(reason)
             end
             return
         end
-        if act_id and native_rl.revoked_activation_id == act_id then
+        -- Reject stale/unacknowledged bridge-origin activations after an explicit HUD Stop
+        -- until the bridge echoes ack_guard_stop_seq >= guard_suppressed_seq.
+        if is_bridge_origin and native_rl.guard_suppressed_seq ~= nil then
             return
         end
         if native_rl.active and act_id and native_rl.activation_id == act_id then
@@ -2010,19 +2132,27 @@ function M.bind(ctx)
             native_rl.specialist = normalize_specialist(cfg.specialist)
             return
         end
+        local req_spec = normalize_specialist(cfg.specialist)
         if lifecycle() ~= "in_game" then
-            fail_activation_init(act_id, "native_rl requires in_game lifecycle")
+            fail_activation_init(act_id, "native_rl requires in_game lifecycle", cfg.origin, req_backend, req_spec)
             return
         end
         if not is_lag_comp_confirmed_off(G.ThePlayer) then
-            fail_activation_init(act_id, "native_rl requires confirmed Lag Compensation OFF")
+            fail_activation_init(
+                act_id,
+                "native_rl requires confirmed Lag Compensation OFF",
+                cfg.origin,
+                req_backend,
+                req_spec,
+                "lag_compensation_not_confirmed_off"
+            )
             return
         end
         local bound_player = G.ThePlayer
         local bound_world = read_world_id()
         local bound_shard = read_shard()
         if not (bound_player and bound_player:IsValid() and bound_world ~= nil and bound_shard ~= nil) then
-            fail_activation_init(act_id, "native_rl requires verified player, world, and shard identity")
+            fail_activation_init(act_id, "native_rl requires verified player, world, and shard identity", cfg.origin, req_backend, req_spec)
             return
         end
 
@@ -2044,7 +2174,7 @@ function M.bind(ctx)
         if backend == "lua" then
             local eng, eng_err = ensure_lua_engine()
             if not eng then
-                fail_activation_init(act_id, eng_err or "lua backend unavailable")
+                fail_activation_init(act_id, eng_err or "lua backend unavailable", cfg.origin, backend, req_spec)
                 return
             end
             pcall(eng.reset)
@@ -2052,7 +2182,7 @@ function M.bind(ctx)
             url = (type(cfg.url) == "string" and http_url_valid and http_url_valid(cfg.url))
                 and cfg.url or (type(native_rl_default_url) == "function" and native_rl_default_url() or nil)
             if not url then
-                fail_activation_init(act_id, "invalid native_rl loopback URL")
+                fail_activation_init(act_id, "invalid native_rl loopback URL", cfg.origin, backend, req_spec)
                 return
             end
         end

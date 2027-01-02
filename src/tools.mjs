@@ -305,6 +305,8 @@ export function createMcp(bridge) {
     source: z.enum(['human', 'bot']).default('human'),
     hz: z.number().int().min(5).max(30).default(20),
     schema: z.enum(['arena', 'combat', 'expedition']).optional().describe('Expedition combines passive arena frames and inputs with a separate world and inventory timeline.'),
+    require_idle: z.boolean().optional(),
+    expected_run_id: z.string().regex(/^[A-Za-z0-9._-]{1,80}$/).optional(),
   }, args => bridge.setDemoRecord(args));
   register('dst_native_rl_mode', 'Toggle the zero-cheat DST Native RL v1.2 live client host. Supports both distilled pure-Lua inference (backend="lua", zero HTTP) and local full-size CUDA policy serving (backend="http"|"cuda" on 127.0.0.1:8771/act backed by libdst_rl). Routes Overworld, Caves, and Ancient Guardian specialists on strictly client-visible state with Lag Compensation OFF and reports Risk Advisor telemetry (p_win, p_death_5s, expected_dmg_5s).', {
     active: z.boolean(),
@@ -327,6 +329,9 @@ export function createMcp(bridge) {
     timeout_seconds: z.number().int().min(5).max(600).default(180),
     expected_session: z.string().min(1).max(128).optional(),
     expected_activation_id: z.string().min(1).max(128).optional(),
+    expected_guard_stop_seq: z.number().int().min(0).optional(),
+    expected_bridge_stop_seq: z.number().int().min(0).optional(),
+    require_idle: z.boolean().optional(),
     decision: inlineDecision.optional(),
   }, ({ decision, ...args }) => {
     const res = bridge.setNativeRlMode(args);

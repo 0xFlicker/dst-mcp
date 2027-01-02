@@ -1093,6 +1093,8 @@ local function observe()
             activation_id = native_rl.activation_id,
             revoked_activation_id = native_rl.revoked_activation_id,
             revoked_reason = native_rl.revoked_reason,
+            guard_stop_seq = native_rl.guard_stop_seq,
+            guard_stop_reason = native_rl.guard_stop_reason,
         },
         map_unet = map_unet.status and map_unet.status() or {ready = false},
         map_predict_result = map_unet.completed_result,
@@ -3231,6 +3233,47 @@ local function install_manual_takeover()
         end
         return false
     end
+    local function gameplay_input_active()
+        if lifecycle() ~= "in_game" then return false end
+        local player = G.ThePlayer
+        local hud = player and player.HUD
+        if hud then
+            if hud.HasInputFocus and hud:HasInputFocus() then return false end
+            local fe = G.TheFrontEnd
+            if fe and fe.textProcessorWidget ~= nil then return false end
+            if fe and fe.GetActiveScreen and fe:GetActiveScreen() and fe:GetActiveScreen() ~= hud then
+                return false
+            end
+        end
+        return true
+    end
+    local function bump_manual_guard_stop()
+        local cur_seq = tonumber(native_rl.guard_stop_seq) or 0
+        local sent_seq = tonumber(native_rl.last_sent_guard_stop_seq) or 0
+        if native_rl.guard_suppressed_seq ~= nil and cur_seq > sent_seq then return end
+        if native_rl.disarm_guard then
+            pcall(native_rl.disarm_guard, "revoked")
+        else
+            native_rl.ambush_armed = false
+            native_rl.guard_stop_seq = cur_seq + 1
+            native_rl.guard_stop_reason = "revoked"
+            native_rl.guard_suppressed_seq = native_rl.guard_stop_seq
+        end
+    end
+    local function handle_manual_takeover(reason)
+        local had_auto = combat.owner_id or combat.armed or combat.encounter or native_rl.active or native_rl.ambush_armed
+        if had_auto then
+            if (native_rl.active or native_rl.ambush_armed) and native_rl.revoke then
+                pcall(native_rl.revoke, reason)
+            else
+                bump_manual_guard_stop()
+            end
+            if combat.owner_id or combat.armed or combat.encounter then combat:cancel(reason) end
+            if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
+        elseif gameplay_input_active() then
+            bump_manual_guard_stop()
+        end
+    end
     local controls = {"CONTROL_MOVE_UP","CONTROL_MOVE_DOWN","CONTROL_MOVE_LEFT","CONTROL_MOVE_RIGHT",
         "CONTROL_ATTACK","CONTROL_ACTION","CONTROL_PRIMARY","CONTROL_SECONDARY","CONTROL_CONTROLLER_ATTACK",
         "CONTROL_CONTROLLER_ACTION","CONTROL_CONTROLLER_ALTACTION","CONTROL_INVENTORY_USEONSELF",
@@ -3240,12 +3283,10 @@ local function install_manual_takeover()
             travel_camera.manual_walk, travel_camera.manual_until, travel_camera.run = active and active.id, now()+5, nil
         end
         if viewer.widget and control == G.CONTROL_MAP then viewer.close("manual_map") end
-        if down and not inspecting_map() and not ((control == G.CONTROL_PRIMARY or control == G.CONTROL_SECONDARY) and over_mod_ui()) and (combat.owner_id or combat.armed or combat.encounter or native_rl.active or native_rl.ambush_armed) then
+        if down and not inspecting_map() and not ((control == G.CONTROL_PRIMARY or control == G.CONTROL_SECONDARY) and over_mod_ui()) then
             for _,name in ipairs(controls) do
                 if G[name] and control == G[name] then
-                    if (native_rl.active or native_rl.ambush_armed) and native_rl.revoke then pcall(native_rl.revoke, "Manual gameplay input took control") end
-                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual gameplay input took control") end
-                    if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
+                    handle_manual_takeover("Manual gameplay input took control")
                     break
                 end
             end
@@ -3253,21 +3294,16 @@ local function install_manual_takeover()
         return on_control(this,control,down,...)
     end
     input.OnMouseButton = function(this,button,down,...)
-        if down and not inspecting_map() and not over_mod_ui() and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT)
-            and (combat.owner_id or combat.armed or combat.encounter or native_rl.active or native_rl.ambush_armed) then
-            if (native_rl.active or native_rl.ambush_armed) and native_rl.revoke then pcall(native_rl.revoke, "Manual mouse input took control") end
-            if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual mouse input took control") end
-            if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
+        if down and not inspecting_map() and not over_mod_ui() and (button == G.MOUSEBUTTON_LEFT or button == G.MOUSEBUTTON_RIGHT) then
+            handle_manual_takeover("Manual mouse input took control")
         end
         return on_mouse(this,button,down,...)
     end
     input.OnRawKey = function(this,key,down,...)
-        if down and not inspecting_map() and (combat.owner_id or combat.armed or combat.encounter or native_rl.active or native_rl.ambush_armed) then
+        if down and not inspecting_map() then
             for _,name in ipairs({"KEY_1","KEY_2","KEY_3","KEY_4","KEY_5","KEY_6","KEY_7","KEY_8","KEY_9","KEY_0"}) do
                 if G[name] and key == G[name] then
-                    if (native_rl.active or native_rl.ambush_armed) and native_rl.revoke then pcall(native_rl.revoke, "Manual inventory input took control") end
-                    if combat.owner_id or combat.armed or combat.encounter then combat:cancel("Manual inventory input took control") end
-                    if cm.hud and cm.hud.refresh_hud then pcall(cm.hud.refresh_hud) end
+                    handle_manual_takeover("Manual inventory input took control")
                     break
                 end
             end
@@ -3796,7 +3832,7 @@ local function update_action()
     end
 end
 
-local function execute(command)
+local function execute(command, pre_control_owner)
     if type(command) ~= "table" or type(command.id) ~= "string" then error("Malformed bridge command") end
     if seen[command.id] then return end
     -- The bridge repeats deferred commands after the encounter clears.
@@ -3828,8 +3864,31 @@ local function execute(command)
             finish(command.id, "succeeded", {stopped = true, owner_retained = true})
             return
         end
-        if command.owner_id and command.owner_id ~= json.null and command.owner_id == combat.revoked_owner_id then
-            finish(command.id, "cancelled", {stopped = false}, "Automatic stop belongs to a revoked owner")
+        local scoped_owner = (command.owner_id and command.owner_id ~= json.null) and command.owner_id or nil
+        if scoped_owner then
+            if scoped_owner == combat.revoked_owner_id then
+                finish(command.id, "cancelled", {stopped = false}, "Automatic stop belongs to a revoked owner")
+                return
+            end
+            if (combat.owner_id and combat.owner_id ~= scoped_owner)
+                or (active and active.owner_id and active.owner_id ~= scoped_owner)
+                or (not combat.owner_id and pre_control_owner and pre_control_owner ~= scoped_owner) then
+                finish(command.id, "cancelled", {stopped = false}, "Automatic stop belongs to an inactive owner")
+                return
+            end
+        end
+        if scoped_owner and native_rl.active and native_rl.origin == "hud" then
+            -- Preserve an unrelated user-started HUD encounter while still releasing the failed owner's armed state.
+            combat.owner_id, combat.encounter, combat.orphaned, combat.paused, combat.paused_at = nil, nil, false, false, nil
+            combat.armed, combat.floor_escape, combat.floor_sample, combat.policy, combat.route = false, nil, nil, nil, nil
+            combat.keep_defense, combat.release_requested = false, nil
+            resume_after_combat = nil
+            if active and (active.owner_id == nil or active.owner_id == scoped_owner) then
+                finish(active.id, "cancelled", nil, "Stopped by agent")
+            end
+            native_rl.ambush_armed = false
+            emergency_light = nil
+            finish(command.id, "succeeded", {stopped = true})
             return
         end
         combat:cancel("Stopped by agent", "cancelled", false)
@@ -4266,6 +4325,9 @@ local function execute(command)
     else
         error("Unsupported command: " .. tostring(command.verb))
     end
+    if active and active.owner_id == nil and command.owner_id and command.owner_id ~= json.null then
+        active.owner_id = command.owner_id
+    end
     last_error = nil
 end
 
@@ -4595,6 +4657,7 @@ local function exchange()
     observation.viewer_map = {visible = viewer.widget ~= nil, count = viewer.count, last_close_reason = viewer.last_reason,
         last_duration = viewer.last_duration, travel_distance = viewer.travelled, capture = projection}
     started = G.walltime()
+    native_rl.last_sent_guard_stop_seq = tonumber(observation.native_rl and observation.native_rl.guard_stop_seq) or 0
     local payload = json.encode_compliant({session = session, seq = seq, lifecycle = lifecycle(), observation = observation, results = results})
     sample.encode_ms = (G.walltime() - started) * 1000
     transport.inflight_since = now()
@@ -4652,11 +4715,44 @@ local function exchange()
                 report_error("Recorder setup failed: " .. demo_rec.failure)
             end
         end
-        if response.native_rl_mode ~= nil and native_rl.sync then
-            local ok_n, err_n = pcall(native_rl.sync, response.native_rl_mode)
-            if not ok_n then report_error("native_rl sync failed: " .. tostring(err_n)) end
+        if response.native_rl_mode ~= nil then
+            if native_rl.sync then
+                local ok_n, err_n = pcall(native_rl.sync, response.native_rl_mode)
+                if not ok_n then report_error("native_rl sync failed: " .. tostring(err_n)) end
+            elseif type(response.native_rl_mode) == "table" and native_rl.guard_suppressed_seq ~= nil then
+                local ack = tonumber(response.native_rl_mode.ack_guard_stop_seq)
+                if ack and ack >= native_rl.guard_suppressed_seq then
+                    native_rl.guard_suppressed_seq = nil
+                end
+            end
         end
-        combat:control(response.control)
+        local unacked_hud_stop = native_rl.guard_suppressed_seq ~= nil
+        local skip_release_for_stale_stop = false
+        local cmd = response.command
+        if type(cmd) == "table" and cmd ~= json.null and cmd.verb == "stop" then
+            local cmd_args = type(cmd.args) == "table" and cmd.args or {}
+            local scoped_owner = (cmd.owner_id and cmd.owner_id ~= json.null) and cmd.owner_id or nil
+            if scoped_owner and not cmd_args.action_id then
+                local stale_owner = (scoped_owner == combat.revoked_owner_id)
+                    or (combat.owner_id and combat.owner_id ~= scoped_owner)
+                    or (active and active.owner_id and active.owner_id ~= scoped_owner)
+                if stale_owner and type(response.control) == "table" and response.control.intent == "release" then
+                    skip_release_for_stale_stop = true
+                end
+            end
+        end
+        local pre_control_owner = combat.owner_id
+        if not skip_release_for_stale_stop then
+            if unacked_hud_stop then
+                -- While an explicit HUD Stop has not yet been acknowledged via ack_guard_stop_seq,
+                -- reject stale ownership/keep_defense grants (intent ~= "release").
+                if type(response.control) == "table" and response.control.intent == "release" then
+                    combat:control(response.control)
+                end
+            else
+                combat:control(response.control)
+            end
+        end
         for _ = 1, sent_results do table.remove(results, 1) end
         if pending_join and sent_results > 0 then
             local joining = pending_join
@@ -4671,17 +4767,28 @@ local function exchange()
             return
         end
         if response.command and response.command ~= json.null then
-            local executed, message = pcall(execute, response.command)
-            if not executed then
-                report_error(message)
-                if not combat.encounter and not native_rl.active then
-                    stop_player()
-                    if active and active.id ~= response.command.id then finish(active.id, "failed", nil, tostring(message)) end
+            local cmd_verb = type(response.command) == "table" and response.command.verb or nil
+            if unacked_hud_stop and cmd_verb ~= "stop" and cmd_verb ~= "join" and cmd_verb ~= "select_character" then
+                if type(response.command) == "table" and type(response.command.id) == "string" and not seen[response.command.id] then
+                    seen[response.command.id] = true
+                    local stop_msg = native_rl.guard_stop_reason == "revoked"
+                        and "Manual gameplay input took control"
+                        or "User stopped combat from the HUD"
+                    finish(response.command.id, "cancelled", nil, stop_msg)
                 end
-                finish(response.command.id or "invalid", "failed", nil, tostring(message))
-            elseif message == true then
-                -- Deliver the provisional MIGRATE receipt before the native shard reset.
-                exchange()
+            else
+                local executed, message = pcall(execute, response.command, pre_control_owner)
+                if not executed then
+                    report_error(message)
+                    if not combat.encounter and not native_rl.active then
+                        stop_player()
+                        if active and active.id ~= response.command.id then finish(active.id, "failed", nil, tostring(message)) end
+                    end
+                    finish(response.command.id or "invalid", "failed", nil, tostring(message))
+                elseif message == true then
+                    -- Deliver the provisional MIGRATE receipt before the native shard reset.
+                    exchange()
+                end
             end
         end
     end
@@ -4929,19 +5036,39 @@ do
                     native_rl.backend = pref
                     native_rl.revoked_activation_id = nil
                     native_rl.revoked_reason = nil
-                    native_rl.ambush_armed = want
-                    if not want and native_rl.active and native_rl.ambush_triggered and native_rl.stop then
-                        pcall(native_rl.stop, "passive_guard_off")
+                    if want then
+                        native_rl.ambush_armed = true
+                    else
+                        native_rl.ambush_armed = false
+                        if native_rl.active and native_rl.ambush_triggered and native_rl.stop then
+                            pcall(native_rl.stop, "passive_guard_off")
+                        end
                     end
                     sync_combat_loop()
                 end,
                 stop_all_combat = function(reason)
-                    if native_rl.active and native_rl.stop then pcall(native_rl.stop, reason or "stopped_by_hud") end
-                    if reason == "stopped_by_hud" then
-                        native_rl.ambush_armed = false
+                    local effective_reason = reason or "stopped_by_hud"
+                    local was_active = native_rl.active == true
+                    if was_active and native_rl.stop then pcall(native_rl.stop, effective_reason) end
+                    if effective_reason == "stopped_by_hud" then
+                        if native_rl.disarm_guard then
+                            pcall(native_rl.disarm_guard, effective_reason)
+                        else
+                            native_rl.ambush_armed = false
+                            native_rl.guard_stop_seq = (native_rl.guard_stop_seq or 0) + 1
+                            native_rl.guard_stop_reason = effective_reason
+                            native_rl.guard_suppressed_seq = native_rl.guard_stop_seq
+                        end
+                        if combat.owner_id or combat.armed or active or resume_after_combat or emergency_light then
+                            combat:cancel("User stopped combat from the HUD", "cancelled", true)
+                        elseif was_active then
+                            stop_player()
+                        end
+                    elseif was_active then
+                        stop_player()
                     end
                     if cm.boss_router and cm.boss_router.on_disengage then
-                        pcall(cm.boss_router.on_disengage, reason or "stopped_by_hud")
+                        pcall(cm.boss_router.on_disengage, effective_reason)
                     end
                     sync_combat_loop()
                 end,

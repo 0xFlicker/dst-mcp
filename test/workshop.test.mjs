@@ -171,6 +171,8 @@ local jsonenv = {_G = _G, require = require, module = function() end}
 assert(load(DST_JSON_SOURCE, "@installed-dst/json.lua", "t", jsonenv))()
 local clock, real_clock = 5, 50
 local exchange_tick, watchdog_tick, postinit, ex_body, ex_cb = nil, nil, nil, nil, nil
+local update_fns, cave_tag, mock_world_ents = {}, false, {}
+local stop_all_controls_count = 0
 local class_hooks, key_handlers = {}, {}
 local function noop() end
 local function mw(name)
@@ -186,11 +188,11 @@ local function mw(name)
   function w:SetTint() end
   function w:SetColour() end
   function w:SetString() end
-  function w:SetText() end
+  function w:SetText(s) self._text = s end
   function w:SetFont() end
   function w:SetTextSize() end
   function w:SetTextColour() end
-  function w:SetOnClick() end
+  function w:SetOnClick(fn) self._onclick = fn end
   function w:SetClickable() end
   function w:SetHAnchor() end
   function w:SetVAnchor() end
@@ -208,6 +210,9 @@ G = {
   rawget = rawget, rawset = rawset, coroutine = coroutine, collectgarbage = collectgarbage,
   package = {loaded = {}}, load = load, loadstring = load, json = jsonenv,
   UIFONT = "talkingfont", ANCHOR_LEFT = 1, ANCHOR_BOTTOM = 2, SCALEMODE_PROPORTIONAL = 1,
+  CONTROL_MOVE_UP = 1, CONTROL_MOVE_DOWN = 2, CONTROL_MOVE_LEFT = 3, CONTROL_MOVE_RIGHT = 4,
+  MOUSEBUTTON_LEFT = 1000, MOUSEBUTTON_RIGHT = 1001,
+  KEY_1 = 49, KEY_2 = 50,
   GetStaticTime = function() return clock end,
   GetTimeRealSeconds = function() return clock end,
   walltime = function() real_clock = real_clock + 0.001; return real_clock end,
@@ -221,7 +226,12 @@ G = {
   TheInput = {OnControl = noop, OnMouseButton = noop, OnRawKey = noop, AddKeyHandler = function(_, fn) key_handlers[#key_handlers+1] = fn end},
   TheGlobalInstance = {
     components = {},
-    AddComponent = function(self, n) self.components[n] = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop} end,
+    AddComponent = function(self, n)
+      self.components[n] = {
+        AddOnUpdateFn = function(_, fn) update_fns[fn] = true end,
+        RemoveOnUpdateFn = function(_, fn) update_fns[fn] = nil end,
+      }
+    end,
     DoStaticPeriodicTask = function(_, period, fn)
       if period == 0.25 then exchange_tick = fn elseif period == 0.1 then watchdog_tick = fn end
       return {Cancel = noop}
@@ -229,13 +239,16 @@ G = {
     DoStaticTaskInTime = function(_, _, fn) fn() end,
   },
   TheSim = {
-    FindEntities = function() return {} end,
+    FindEntities = function() return mock_world_ents end,
     GetScreenSize = function() return 1280, 720 end,
     GetPersistentString = function(_, _, cb) cb(false, "") end,
     SetPersistentString = noop,
     QueryServer = function(_, url, cb, method, body)
       if url == "http://127.0.0.1:8771/health" and method == "GET" then
-        if cb then cb('{"ok":false}', false, 0) end
+        if cb then cb('{"ok":true}', true, 200) end
+        return
+      end
+      if url == "http://127.0.0.1:8771/act" and method == "POST" then
         return
       end
       assert(url == "http://127.0.0.1:8766/exchange", "Dev mode must still hit local MCP bridge, got " .. tostring(url))
@@ -243,8 +256,8 @@ G = {
     end,
   },
   TheWorld = {
-    state = {phase = "day", cycles = 0, time = 0.2, season = "autumn", isfullmoon = false},
-    HasTag = function() return false end,
+    state = {phase = "day", cavephase = "day", iscaveday = true, cycles = 0, time = 0.2, season = "autumn", isfullmoon = false},
+    HasTag = function(_, tag) return tag == "cave" and cave_tag == true end,
     Map = {IsPassableAtPoint = function() return true end, IsVisualGroundAtPoint = function() return true end, IsOceanAtPoint = function() return false end, GetTileAtPoint = function() return 6 end, GetTileCenterPoint = function() return 2, 0, 2 end},
     GroundCreep = {OnCreep = function() return false end},
     GroundTiles = {},
@@ -254,13 +267,14 @@ G = {
   CanPrototypeRecipe = function() return true end, CanEntitySeeTarget = function() return true end,
   EQUIPSLOTS = {HANDS = "hands", BODY = "body", HEAD = "head"},
   RPC = {DirectWalking = 1, StopWalking = 2, LeftClick = 3, AttackButton = 5},
-  ACTIONS = {WALKTO = {code = 11}, ATTACK = {code = 12}},
+  ACTIONS = {WALKTO = {code = 11}, ATTACK = {code = 12}, EQUIP = {code = 13}},
   AllRecipes = {}, SendRPCToServer = noop, Ents = {},
   ThePlayer = {
     GUID = 1, prefab = "wilson", HUD = hud,
     IsValid = function() return true end, GetDisplayName = function() return "Wilson" end, HasTag = function() return false end,
     entity = {IsVisible = function() return true end, CanPredictMovement = function() return false end},
     GetPhysicsRadius = function() return 0.5 end,
+    GetDistanceSqToInst = function() return 0.08 end,
     CanSeePointOnMiniMap = function() return true end,
     player_classified = {},
     Transform = {GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end},
@@ -268,8 +282,8 @@ G = {
     LightWatcher = {IsInLight = function() return true end, GetLightValue = function() return 1 end},
     IsInLight = function() return true end,
     components = {
-      playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ClearActionHold = noop, RemoteStopAllControls = noop, RemoteStopWalking = noop, GetPlatformRelativePosition = function(_, x, z) return nil, x, z end},
-      playeractionpicker = {GetLeftClickActions = function() return {} end, GetRightClickActions = function() return {} end, SortActionList = function() return {} end, GetInventoryActions = function() return {} end, GetEquippedActions = function() return {} end, GetSceneActions = function() return {} end, GetPointActions = function() return {} end},
+      playercontroller = {IsBusy = function() return false end, IsEnabled = function() return true end, ClearActionHold = noop, RemoteStopAllControls = function() stop_all_controls_count = stop_all_controls_count + 1 end, RemoteStopWalking = noop, GetPlatformRelativePosition = function(_, x, z) return nil, x, z end},
+      playeractionpicker = {GetLeftClickActions = function() return {} end, GetRightClickActions = function() return {} end, SortActionList = function() return {} end, GetInventoryActions = function() return {{action = G.ACTIONS.EQUIP}} end, GetEquippedActions = function() return {} end, GetSceneActions = function() return {} end, GetPointActions = function() return {} end},
       skilltreeupdater = {GetActivatedSkills = function() return {} end},
     },
     replica = {
@@ -278,9 +292,15 @@ G = {
       sanity = {GetCurrent = function() return 200 end, Max = function() return 200 end, GetPercent = function() return 1 end},
       combat = {CanTarget = function() return true end},
       builder = {IsBusy = function() return false end, KnowsRecipe = function() return true end, CanBuild = function() return false end, HasIngredients = function() return false end, IsBuildBuffered = function() return false end, CanLearn = function() return true end, GetTechTrees = function() return {} end},
-      inventory = {GetEquippedItem = function() return nil end, GetEquips = function() return {} end, GetItems = function() return {} end, GetOverflowContainer = function() return nil end, GetActiveItem = function() return nil end, GetNumSlots = function() return 15 end, IsFull = function() return false end},
+      inventory = {GetEquippedItem = function() return nil end, GetEquips = function() return {} end, GetItems = function() return {[1] = G.Ents[42]} end, GetOverflowContainer = function() return nil end, GetActiveItem = function() return nil end, GetNumSlots = function() return 15 end, IsFull = function() return false end, UseItemFromInvTile = noop},
     },
   },
+}
+G.Ents[42] = {
+  GUID = 42, prefab = "axe",
+  IsValid = function() return true end, HasTag = function() return false end,
+  GetDisplayName = function() return "Axe" end,
+  replica = {},
 }
 local srcs = {
   ["scripts/dst_mcp/control.lua"] = DEV_CONTROL,
@@ -295,7 +315,7 @@ local env = {
   GLOBAL = G,
   AddGamePostInit = function(fn) postinit = fn end,
   AddClassPostConstruct = function(c, fn) class_hooks[c] = fn end,
-  GetModConfigData = function() return nil end,
+  GetModConfigData = function(k) if k == "combat_backend" then return "http" end return nil end,
 }
 env.modimport = function(p) return assert(load(assert(srcs[p], p), "@" .. p, "t", env))() end
 assert(load(DEV_MODMAIN, "@mod/modmain.lua", "t", env))()
@@ -309,6 +329,469 @@ local req = jsonenv.decode(ex_body)
 assert(not req.observation.observation_failed, "Dev-MCP observe() must succeed cleanly")
 ex_cb(jsonenv.encode_compliant({ack_seq = req.seq, control = {bridge_id = "dev", intent = "release"}}), true, 200)
 watchdog_tick()
+
+-- Regression 1: owner-scoped stop during a user HUD encounter must cancel an in-flight equip
+-- action (both owner-tagged and ownerless!) without cancelling the user's HUD native_rl encounter.
+local function roundtrip(reply)
+  exchange_tick()
+  local r = jsonenv.decode(ex_body)
+  reply.ack_seq = r.seq
+  ex_cb(jsonenv.encode_compliant(reply), true, 200)
+  return r
+end
+local function find_res(results, id)
+  for _, item in ipairs(results or {}) do
+    if item.id == id then return item end
+  end
+  return nil
+end
+
+-- Case 1a: equip dispatched WITH owner_id="task-1", user starts HUD Evade (key X=120), scoped stop arrives.
+roundtrip({
+  control = {bridge_id = "dev", intent = "run", owner_id = "task-1", keep_defense = true},
+  native_rl_mode = {active = false, ambush_armed = true},
+  command = {id = "cmd-eq-owned", verb = "equip", owner_id = "task-1", args = {item_id = "42"}},
+})
+key_handlers[1](120, true) -- X starts user HUD Evade (origin = "hud")
+local obs_hud = roundtrip({
+  command = {id = "cmd-stop-owned", verb = "stop", owner_id = "task-1", args = {}},
+})
+assert(find_res(obs_hud.results, "cmd-eq-owned") == nil, "equip must still be in-flight before scoped stop")
+assert(obs_hud.observation.native_rl.active == true, "HUD Evade must be active before scoped stop")
+local after_stop_owned = roundtrip({})
+local eq_owned_res = find_res(after_stop_owned.results, "cmd-eq-owned")
+local stop_owned_res = find_res(after_stop_owned.results, "cmd-stop-owned")
+assert(eq_owned_res and eq_owned_res.status == "cancelled", "scoped stop during HUD combat must cancel owned equip")
+assert(stop_owned_res and stop_owned_res.status == "succeeded", "scoped stop must succeed")
+assert(after_stop_owned.observation.native_rl.active == true, "scoped stop must preserve user HUD combat")
+assert(after_stop_owned.observation.native_rl.ambush_armed == false, "scoped stop must clear ambush_armed")
+assert(after_stop_owned.observation.local_control.owner_id == nil, "scoped stop must clear combat.owner_id")
+
+-- Case 1b: start task-2 equip, then user starts HUD combat; an unrelated inactive owner's
+-- stop must be rejected without cancelling task-2's equip, and task-2's own stop cancels it
+-- while keeping HUD combat active!
+roundtrip({native_rl_mode = {active = false, force_stop = true}})
+roundtrip({
+  control = {bridge_id = "dev", intent = "run", owner_id = "task-2", keep_defense = true},
+  command = {id = "cmd-eq-task2", verb = "equip", owner_id = "task-2", args = {item_id = "42"}},
+})
+key_handlers[1](120, true) -- X starts user HUD Evade while task-2 equip is in flight
+local obs_other = roundtrip({
+  command = {id = "cmd-stop-wrong", verb = "stop", owner_id = "wrong-owner", args = {}},
+})
+assert(find_res(obs_other.results, "cmd-eq-task2") == nil, "task-2 equip must still be in-flight")
+assert(obs_other.observation.native_rl.active == true, "HUD combat must be active")
+local after_wrong = roundtrip({
+  command = {id = "cmd-stop-task2", verb = "stop", owner_id = "task-2", args = {}},
+})
+local wrong_res = find_res(after_wrong.results, "cmd-stop-wrong")
+assert(wrong_res and wrong_res.status == "cancelled", "inactive owner stop must be rejected")
+assert(find_res(after_wrong.results, "cmd-eq-task2") == nil, "inactive owner stop must NOT cancel task-2 equip")
+local after_stop_task2 = roundtrip({})
+local eq_t2_res = find_res(after_stop_task2.results, "cmd-eq-task2")
+assert(eq_t2_res and eq_t2_res.status == "cancelled", "task-2 scoped stop during HUD combat must cancel equip, got results=" .. jsonenv.encode_compliant(after_stop_task2.results) .. " err=" .. tostring(after_stop_task2.observation.last_error))
+assert(after_stop_task2.observation.native_rl.active == true, "HUD combat must remain active after task-2 equip cancel")
+
+-- Case 1b2: non-HUD equip owned by task-2 with a concurrent release intent + stale scoped stop
+-- for a different owner MUST reject the stale stop and NOT cancel task-2's active equip!
+roundtrip({native_rl_mode = {active = false, force_stop = true}})
+roundtrip({
+  control = {bridge_id = "dev", intent = "run", owner_id = "task-2", keep_defense = true},
+  command = {id = "cmd-eq-release-guard", verb = "equip", owner_id = "task-2", args = {item_id = "42"}},
+})
+roundtrip({
+  control = {bridge_id = "dev", intent = "release"},
+  command = {id = "cmd-stale-stop-after-release", verb = "stop", owner_id = "stale-owner", args = {}},
+})
+local after_stale_rel = roundtrip({})
+local stale_rel_res = find_res(after_stale_rel.results, "cmd-stale-stop-after-release")
+assert(stale_rel_res and stale_rel_res.status == "cancelled", "stale scoped stop after release must be rejected")
+assert(find_res(after_stale_rel.results, "cmd-eq-release-guard") == nil, "stale scoped stop after release must NOT cancel task-2 active equip")
+assert(after_stale_rel.observation.local_control.owner_id == "task-2", "stale scoped stop with release intent must preserve task-2 ownership")
+assert(after_stale_rel.observation.local_control.revoked_owner_id ~= "task-2", "stale scoped stop must not revoke task-2")
+-- Clean up task-2's equip using task-2's own scoped stop
+roundtrip({
+  command = {id = "cmd-cleanup-task2", verb = "stop", owner_id = "task-2", args = {}},
+})
+local after_cleanup_t2 = roundtrip({})
+local cleanup_eq_res = find_res(after_cleanup_t2.results, "cmd-eq-release-guard")
+assert(cleanup_eq_res and cleanup_eq_res.status == "cancelled", "task-2 own stop must still cancel its active equip")
+
+-- Case 1c: suspended cave debris dodge (combat.floor_escape) MUST be cleared by scoped stop
+-- when preserving HUD combat, so defense_owns_movement does not deadlock future bridge commands!
+roundtrip({native_rl_mode = {active = false, force_stop = true}})
+cave_tag = true
+local warn_shadow = {
+  GUID = 99, prefab = "warningshadow",
+  IsValid = function() return true end, HasTag = function() return false end,
+  GetDisplayName = function() return "Warning" end,
+  entity = {IsVisible = function() return true end},
+  Transform = {GetWorldPosition = function() return 0.2, 0, 0.2 end, GetRotation = function() return 0 end},
+  GetDistanceSqToInst = function() return 0.08 end,
+  replica = {},
+}
+mock_world_ents = {warn_shadow}
+roundtrip({
+  control = {bridge_id = "dev", intent = "run", owner_id = "task-debris", keep_defense = true},
+})
+for fn in pairs(update_fns) do fn() end
+local debris_obs = roundtrip({})
+assert(
+  not debris_obs.observation.observation_failed,
+  "debris_obs observe() failed: " .. tostring(debris_obs.observation.last_error)
+)
+assert(
+  debris_obs.observation.local_control.passage.defense_owns_movement == true,
+  "falling debris warning must enter floor_escape and report defense_owns_movement=true"
+)
+key_handlers[1](120, true) -- User starts HUD Evade during debris dodge
+roundtrip({
+  command = {id = "cmd-stop-debris", verb = "stop", owner_id = "task-debris", args = {}},
+})
+local after_debris_stop = roundtrip({})
+assert(after_debris_stop.observation.native_rl.active == true, "HUD combat must remain active after debris scoped stop")
+assert(
+  after_debris_stop.observation.local_control.passage.defense_owns_movement == false,
+  "scoped stop preserving HUD combat must clear combat.floor_escape so defense_owns_movement returns false"
+)
+mock_world_ents = {}
+cave_tag = false
+
+-- Regression 2: bridge disarm AND failed init while Lag Compensation is ON must report
+-- lag_compensation_not_confirmed_off rather than disarmed_by_bridge or generic init_failed!
+roundtrip({native_rl_mode = {active = false, force_stop = true}})
+local after_force = roundtrip({
+  native_rl_mode = {active = true, backend = "http", activation_id = "act-lag-sync", task_mode = 0, url = "http://127.0.0.1:8771/act"},
+})
+assert(after_force.observation.native_rl.active == false, "force_stop must stop HUD combat")
+local armed_obs = roundtrip({})
+assert(armed_obs.observation.native_rl.active == true, "bridge activation must be active")
+G.ThePlayer.components.playercontroller.locomotor = {} -- simulate Lag Compensation turned ON!
+roundtrip({native_rl_mode = {active = false}})
+local lag_obs = roundtrip({})
+assert(lag_obs.observation.native_rl.active == false)
+assert(lag_obs.observation.native_rl.last_receipt and lag_obs.observation.native_rl.last_receipt.activation_id == "act-lag-sync")
+assert(
+  lag_obs.observation.native_rl.last_receipt.handoff_reason == "lag_compensation_not_confirmed_off",
+  "Expected lag_compensation_not_confirmed_off on disarm with locomotor~=nil, got " .. tostring(lag_obs.observation.native_rl.last_receipt.handoff_reason)
+)
+-- Also verify init-time Lag Compensation ON emits structured lag_compensation_not_confirmed_off!
+roundtrip({
+  native_rl_mode = {active = true, backend = "http", activation_id = "act-lag-init", task_mode = 0, url = "http://127.0.0.1:8771/act"},
+})
+local lag_init_obs = roundtrip({})
+G.ThePlayer.components.playercontroller.locomotor = nil
+assert(lag_init_obs.observation.native_rl.active == false)
+assert(lag_init_obs.observation.native_rl.revoked_activation_id == "act-lag-init")
+assert(lag_init_obs.observation.native_rl.revoked_status == "failed")
+assert(
+  lag_init_obs.observation.native_rl.last_receipt
+    and lag_init_obs.observation.native_rl.last_receipt.activation_id == "act-lag-init"
+    and lag_init_obs.observation.native_rl.last_receipt.handoff_reason == "lag_compensation_not_confirmed_off",
+  "Expected structured lag_compensation_not_confirmed_off on init with locomotor~=nil, got "
+    .. tostring(lag_init_obs.observation.native_rl.last_receipt and lag_init_obs.observation.native_rl.last_receipt.handoff_reason)
+)
+
+-- Regression 3: clicking the HUD Stop button must immediately stop native_rl, clear ambush_armed,
+-- AND cancel suspended native work + revoke combat.owner_id directly on the client!
+local function find_btn_by_text(root, label)
+  if root._text == label and root._onclick then return root end
+  for _, ch in ipairs(root.children or {}) do
+    local found = find_btn_by_text(ch, label)
+    if found then return found end
+  end
+  return nil
+end
+local stop_btn = find_btn_by_text(hud.controls.topright_root, "Stop")
+assert(stop_btn ~= nil, "HUD Stop button must exist")
+roundtrip({
+  control = {bridge_id = "dev", intent = "run", owner_id = "task-hudstop", keep_defense = true},
+  native_rl_mode = {active = true, backend = "http", activation_id = "act-hudstop", ambush_armed = true, task_mode = 0, url = "http://127.0.0.1:8771/act"},
+})
+-- Start an equip while active bridge RL is off, then arm bridge RL and click HUD Stop!
+roundtrip({native_rl_mode = {active = false, force_stop = true}})
+roundtrip({
+  control = {bridge_id = "dev", intent = "run", owner_id = "task-hudstop", keep_defense = true},
+  native_rl_mode = {active = false, ambush_armed = true},
+  command = {id = "cmd-eq-hudstop", verb = "equip", owner_id = "task-hudstop", args = {item_id = "42"}},
+})
+roundtrip({
+  native_rl_mode = {active = true, backend = "http", activation_id = "act-hudstop-2", ambush_armed = true, task_mode = 0, url = "http://127.0.0.1:8771/act"},
+})
+stop_btn._onclick()
+local after_hud_stop = roundtrip({})
+local hudstop_eq_res = find_res(after_hud_stop.results, "cmd-eq-hudstop")
+assert(hudstop_eq_res and hudstop_eq_res.status == "cancelled", "HUD Stop button must directly cancel suspended client work")
+assert(after_hud_stop.observation.native_rl.active == false, "HUD Stop button must stop active native_rl")
+assert(after_hud_stop.observation.native_rl.ambush_armed == false, "HUD Stop button must disarm ambush_armed")
+assert(
+  after_hud_stop.observation.native_rl.last_receipt
+    and after_hud_stop.observation.native_rl.last_receipt.handoff_reason == "stopped_by_hud",
+  "HUD Stop button must record stopped_by_hud receipt"
+)
+assert(after_hud_stop.observation.local_control.owner_id == nil, "HUD Stop button must clear combat.owner_id")
+assert(after_hud_stop.observation.local_control.revoked_owner_id == "task-hudstop", "HUD Stop button must revoke combat owner")
+
+-- Regression 3b: guard-only HUD Stop (ambush_armed=true, active=false, no combat owner)
+-- must preserve any prior completed_bridge_receipt, increment guard_stop_seq, AND resist an
+-- in-flight bridge reply still repeating ambush_armed=true until the bridge sends ack_guard_stop_seq!
+local cur_gs = after_hud_stop.observation.native_rl.guard_stop_seq or 0
+roundtrip({native_rl_mode = {active = false, ambush_armed = false, ack_guard_stop_seq = cur_gs}})
+-- First create a completed bridge receipt (act-preserve-me) so we prove guard-only stop preserves it!
+roundtrip({native_rl_mode = {active = true, backend = "http", activation_id = "act-preserve-me", ambush_armed = true, ack_guard_stop_seq = cur_gs, task_mode = 0, url = "http://127.0.0.1:8771/act"}})
+roundtrip({native_rl_mode = {active = false, ambush_armed = true, ack_guard_stop_seq = cur_gs}})
+local guard_armed_obs = roundtrip({})
+assert(guard_armed_obs.observation.native_rl.ambush_armed == true, "guard must be armed before guard-only HUD Stop")
+assert(guard_armed_obs.observation.native_rl.completed_bridge_receipt.activation_id == "act-preserve-me")
+local prev_guard_seq = guard_armed_obs.observation.native_rl.guard_stop_seq or 0
+stop_btn._onclick()
+-- Simulate an in-flight heartbeat that still carries old ack_guard_stop_seq and ambush_armed=true!
+local guard_stop_obs = roundtrip({native_rl_mode = {active = false, ambush_armed = true, ack_guard_stop_seq = prev_guard_seq}})
+assert(guard_stop_obs.observation.native_rl.ambush_armed == false, "guard-only HUD Stop must clear ambush_armed")
+assert(
+  (guard_stop_obs.observation.native_rl.guard_stop_seq or 0) == prev_guard_seq + 1
+    and guard_stop_obs.observation.native_rl.guard_stop_reason == "stopped_by_hud",
+  "guard-only HUD Stop must increment guard_stop_seq with stopped_by_hud"
+)
+assert(
+  guard_stop_obs.observation.native_rl.completed_bridge_receipt
+    and guard_stop_obs.observation.native_rl.completed_bridge_receipt.activation_id == "act-preserve-me",
+  "guard-only HUD Stop must NOT overwrite prior completed_bridge_receipt"
+)
+local ack_seq = guard_stop_obs.observation.native_rl.guard_stop_seq
+local after_inflight = roundtrip({native_rl_mode = {active = false, ambush_armed = false, ack_guard_stop_seq = ack_seq}})
+assert(after_inflight.observation.native_rl.ambush_armed == false, "in-flight ambush_armed=true must NOT re-arm guard after HUD Stop")
+-- Even if the user presses HUD Stop while the guard is ALREADY OFF AND the clearing response
+-- was lost, a subsequent deliberate arm carrying the acknowledged guard_stop_seq MUST succeed!
+stop_btn._onclick()
+local idle_stop_obs = roundtrip({})
+local idle_ack = idle_stop_obs.observation.native_rl.guard_stop_seq
+assert(idle_ack == ack_seq + 1, "idle HUD Stop when guard is off must still advance guard_stop_seq")
+roundtrip({native_rl_mode = {active = false, ambush_armed = true, ack_guard_stop_seq = idle_ack}})
+local rearmed_obs = roundtrip({})
+assert(rearmed_obs.observation.native_rl.ambush_armed == true, "deliberate re-arm carrying ack_guard_stop_seq must succeed even without an intermediate false reply")
+
+-- Regression 3c: HUD-only combat (no bridge owner!) stopped via Stop button MUST release buffered
+-- controls ONCE (stop_player -> RemoteStopAllControls) AND increment guard_stop_seq if guard was armed!
+key_handlers[1](120, true) -- X starts HUD Evade (origin = "hud", no combat owner)
+local hud_only_obs = roundtrip({})
+assert(hud_only_obs.observation.native_rl.active == true)
+local prev_seq_c = hud_only_obs.observation.native_rl.guard_stop_seq or 0
+local before_hud_only_stops = stop_all_controls_count
+stop_btn._onclick()
+assert(stop_all_controls_count == before_hud_only_stops + 1, "HUD-only stop must call stop_player() once to release buffered actions, got delta=" .. tostring(stop_all_controls_count - before_hud_only_stops))
+local after_hud_only = roundtrip({})
+assert(after_hud_only.observation.native_rl.active == false)
+assert(after_hud_only.observation.native_rl.ambush_armed == false)
+assert((after_hud_only.observation.native_rl.guard_stop_seq or 0) == prev_seq_c + 1, "HUD-origin stop with armed guard must increment guard_stop_seq")
+
+-- Regression 3d: after HUD Stop, an in-flight bridge response carrying a brand-new active=true
+-- activation with an unacknowledged ack_guard_stop_seq MUST be rejected until the bridge
+-- acknowledges guard_stop_seq, while deliberate local HUD actions still succeed immediately!
+local unack_seq = prev_seq_c
+local cur_seq_d = after_hud_only.observation.native_rl.guard_stop_seq
+local stale_act_obs = roundtrip({
+  native_rl_mode = {
+    active = true,
+    backend = "http",
+    activation_id = "act-stale-after-hud-stop",
+    ambush_armed = true,
+    ack_guard_stop_seq = unack_seq,
+    task_mode = 0,
+    url = "http://127.0.0.1:8771/act",
+  },
+})
+assert(stale_act_obs.observation.native_rl.active == false, "unacknowledged bridge active=true after HUD Stop must be rejected")
+assert(stale_act_obs.observation.native_rl.ambush_armed == false, "unacknowledged bridge ambush_armed=true after HUD Stop must remain suppressed")
+-- Deliberate local HUD action (Evade) must still work immediately even before bridge ack,
+-- and stopping/toggling local guard must not unmask another stale unacknowledged bridge activation!
+key_handlers[1](120, true) -- X starts local HUD Evade
+local local_after_stop = roundtrip({})
+assert(local_after_stop.observation.native_rl.active == true, "local HUD combat must still start immediately after HUD Stop")
+-- Another stale bridge activation with old ack_guard_stop_seq must NOT hijack or re-arm
+stop_btn._onclick()
+local stop_d2 = roundtrip({})
+local seq_d2 = stop_d2.observation.native_rl.guard_stop_seq
+assert(seq_d2 == cur_seq_d + 1)
+
+-- Regression 3e: while HUD Stop (seq_d2) is unacknowledged by the bridge, an in-flight bridge
+-- response carrying control.intent="run" (assigning a new owner) AND a gameplay command (e.g. equip)
+-- MUST NOT reacquire combat.owner_id or execute the command; it must cancel the command while
+-- still acknowledging sent results and permitting explicit stop commands!
+local stale_gp_res = roundtrip({
+  control = { bridge_id = "dev", owner_id = "task-inflight-after-stop", intent = "run", keep_defense = true },
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = cur_seq_d },
+  command = { id = "cmd-inflight-equip", owner_id = "task-inflight-after-stop", verb = "equip", args = { item_id = "999" } },
+})
+local after_stale_gp = roundtrip({
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = cur_seq_d },
+})
+assert(after_stale_gp.observation.local_control.owner_id == nil, "unacknowledged response after HUD Stop must NOT assign combat.owner_id")
+assert(after_stale_gp.observation.active_command == nil, "unacknowledged response after HUD Stop must NOT start equip command")
+local saw_cancelled_equip = false
+for _, r in ipairs(after_stale_gp.results or {}) do
+  if r.id == "cmd-inflight-equip" and r.status == "cancelled" then saw_cancelled_equip = true end
+end
+assert(saw_cancelled_equip, "unacknowledged gameplay command after HUD Stop must report cancelled result")
+-- Explicit stop command must STILL execute even while guard_stop_seq is unacknowledged:
+roundtrip({
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = cur_seq_d },
+  command = { id = "cmd-explicit-stop-during-unack", verb = "stop", args = {} },
+})
+local after_explicit_stop = roundtrip({
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = cur_seq_d },
+})
+local saw_explicit_stop_ok = false
+for _, r in ipairs(after_explicit_stop.results or {}) do
+  if r.id == "cmd-explicit-stop-during-unack" and r.status == "succeeded" then saw_explicit_stop_ok = true end
+end
+assert(saw_explicit_stop_ok, "explicit stop command must still succeed while guard_stop_seq is unacknowledged")
+
+-- Once the bridge echoes ack_guard_stop_seq == seq_d2, fresh bridge control & activations MUST work!
+roundtrip({
+  control = { bridge_id = "dev", owner_id = "task-after-ack", intent = "run", keep_defense = false },
+  native_rl_mode = {
+    active = true,
+    backend = "http",
+    activation_id = "act-fresh-after-ack",
+    ambush_armed = false,
+    ack_guard_stop_seq = seq_d2,
+    task_mode = 0,
+    url = "http://127.0.0.1:8771/act",
+  },
+})
+local fresh_act_obs = roundtrip({})
+assert(fresh_act_obs.observation.native_rl.active == true, "bridge activation carrying ack_guard_stop_seq >= guard_stop_seq must start cleanly")
+assert(fresh_act_obs.observation.native_rl.activation_id == "act-fresh-after-ack")
+assert(fresh_act_obs.observation.local_control.owner_id == "task-after-ack", "bridge control carrying ack_guard_stop_seq >= guard_stop_seq must acquire ownership")
+
+-- Regression 3f: idle manual gameplay input (WASD while native_rl.active=false, ambush_armed=false,
+-- combat.owner_id=nil) MUST bump guard_stop_seq / guard_suppressed_seq so a delayed in-flight
+-- bridge activation carrying the pre-input ack_guard_stop_seq is REJECTED instead of starting
+-- over human gameplay input! Once acknowledged, a subsequent activation MUST succeed.
+roundtrip({
+  control = { bridge_id = "dev", owner_id = nil, intent = "release", keep_defense = false },
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = seq_d2 },
+})
+local idle_before_wasd = roundtrip({
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = seq_d2 },
+})
+assert(idle_before_wasd.observation.native_rl.active == false)
+assert(idle_before_wasd.observation.native_rl.ambush_armed == false)
+assert(idle_before_wasd.observation.local_control.owner_id == nil)
+local seq_before_wasd = idle_before_wasd.observation.native_rl.guard_stop_seq or 0
+
+-- Player presses W while idle, right before a delayed bridge activation arrives!
+G.TheInput:OnControl(G.CONTROL_MOVE_UP, true)
+local delayed_after_wasd = roundtrip({
+  native_rl_mode = {
+    active = true,
+    backend = "http",
+    activation_id = "act-delayed-over-idle-wasd",
+    ambush_armed = true,
+    ack_guard_stop_seq = seq_before_wasd,
+    task_mode = 0,
+    url = "http://127.0.0.1:8771/act",
+  },
+})
+assert(delayed_after_wasd.observation.native_rl.guard_stop_seq == seq_before_wasd + 1, "idle manual WASD must advance guard_stop_seq")
+assert(delayed_after_wasd.observation.native_rl.guard_stop_reason == "revoked", "idle manual WASD must tag guard_stop_reason=revoked")
+local after_delayed_wasd = roundtrip({
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = seq_before_wasd },
+})
+assert(after_delayed_wasd.observation.native_rl.active == false, "delayed bridge activation carrying pre-WASD ack_guard_stop_seq must be rejected")
+assert(after_delayed_wasd.observation.native_rl.ambush_armed == false, "delayed bridge ambush_armed carrying pre-WASD ack_guard_stop_seq must be rejected")
+
+-- Once bridge acknowledges the manual-input guard_stop_seq, a new deliberate activation succeeds!
+local seq_after_wasd = delayed_after_wasd.observation.native_rl.guard_stop_seq
+roundtrip({
+  native_rl_mode = {
+    active = true,
+    backend = "http",
+    activation_id = "act-fresh-after-idle-wasd-ack",
+    ambush_armed = false,
+    ack_guard_stop_seq = seq_after_wasd,
+    task_mode = 0,
+    url = "http://127.0.0.1:8771/act",
+  },
+})
+local recovered_after_wasd = roundtrip({})
+assert(recovered_after_wasd.observation.native_rl.active == true, "new bridge activation carrying ack_guard_stop_seq after idle WASD must succeed")
+assert(recovered_after_wasd.observation.native_rl.activation_id == "act-fresh-after-idle-wasd-ack")
+
+-- Regression 3g: while idle, an in-flight bridge activation arrives AFTER the operator starts a
+-- newer local HUD encounter (origin="hud"): native_rl.sync MUST reject the delayed bridge grant
+-- BEFORE mutating ambush_armed or guard config, preserving the HUD encounter undisturbed!
+roundtrip({
+  native_rl_mode = { active = false, ambush_armed = true, ack_guard_stop_seq = seq_after_wasd, backend = "lua", hz = 10 },
+})
+local idle_before_hud = roundtrip({})
+assert(idle_before_hud.observation.native_rl.active == false)
+assert(idle_before_hud.observation.native_rl.ambush_armed == true)
+-- Operator starts HUD Evade (origin="hud") before delayed bridge grant arrives!
+key_handlers[1](120, true) -- X starts HUD Evade
+local hud_evade_obs = roundtrip({
+  native_rl_mode = {
+    active = true,
+    origin = "bridge",
+    backend = "http",
+    activation_id = "act-delayed-bridge-over-hud",
+    ambush_armed = false,
+    ack_guard_stop_seq = seq_after_wasd,
+    task_mode = 0,
+    hz = 20,
+    url = "http://127.0.0.1:8771/act",
+  },
+})
+local after_delayed_over_hud = roundtrip({})
+assert(after_delayed_over_hud.observation.native_rl.active == true, "HUD encounter must remain active when delayed bridge grant arrives")
+assert(after_delayed_over_hud.observation.native_rl.origin == "hud", "HUD encounter origin must be preserved")
+assert(after_delayed_over_hud.observation.native_rl.activation_id ~= "act-delayed-bridge-over-hud", "delayed bridge activation must NOT replace active HUD encounter")
+assert(after_delayed_over_hud.observation.native_rl.ambush_armed == true, "rejected delayed bridge grant must NOT mutate ambush_armed")
+assert(after_delayed_over_hud.observation.native_rl.last_receipt == nil or after_delayed_over_hud.observation.native_rl.last_receipt.handoff_reason ~= "rearmed", "rejected delayed bridge grant must NOT stop HUD encounter with rearmed")
+
+-- Regression 3h: idle-only bridge grant (require_idle=true) arriving after a local Passive Guard
+-- ambush (origin="ambush") has started MUST be rejected without replacing the ambush encounter!
+stop_btn._onclick()
+local stop_h = roundtrip({})
+local seq_h = stop_h.observation.native_rl.guard_stop_seq
+roundtrip({
+  native_rl_mode = { active = false, ambush_armed = true, ack_guard_stop_seq = seq_h, backend = "lua", hz = 10 },
+})
+-- Trigger a local ambush encounter (origin="ambush") directly via native_rl.sync as check_ambush does:
+local ambush_obs = roundtrip({
+  native_rl_mode = {
+    active = true,
+    origin = "ambush",
+    backend = "http",
+    url = "http://127.0.0.1:8771/act",
+    activation_id = "nrl-guard-ambush-3h",
+    ambush_armed = true,
+    task_mode = 0,
+  },
+})
+local running_ambush = roundtrip({})
+assert(running_ambush.observation.native_rl.active == true and running_ambush.observation.native_rl.origin == "ambush")
+-- In-flight bridge trial grant carrying require_idle=true arrives while ambush is running:
+roundtrip({
+  native_rl_mode = {
+    active = true,
+    origin = "bridge",
+    require_idle = true,
+    backend = "http",
+    activation_id = "act-trial-over-ambush",
+    ambush_armed = false,
+    ack_guard_stop_seq = seq_h,
+    task_mode = 0,
+    url = "http://127.0.0.1:8771/act",
+  },
+})
+local after_idle_grant = roundtrip({})
+assert(after_idle_grant.observation.native_rl.active == true, "ambush encounter must stay active on require_idle bridge grant")
+assert(after_idle_grant.observation.native_rl.origin == "ambush", "ambush origin must be preserved")
+assert(after_idle_grant.observation.native_rl.activation_id == "nrl-guard-ambush-3h", "require_idle bridge grant must NOT replace newly started ambush")
+assert(after_idle_grant.observation.native_rl.ambush_armed == true, "rejected require_idle grant must NOT clear ambush_armed")
+
 DEV_COEXIST_OK = true
 `;
   const L = lauxlib.luaL_newstate();
@@ -336,6 +819,90 @@ DEV_COEXIST_OK = true
     assert.equal(lua.lua_toboolean(L, -1), true);
   } finally {
     lua.lua_close(L);
+  }
+
+  // Regression: if native_rl_host.lua fails to load, HUD Stop fallback must still publish
+  // guard_stop_seq and clear guard_suppressed_seq once the bridge echoes ack_guard_stop_seq
+  // so subsequent gameplay commands are NOT permanently cancelled.
+  const fallbackHarness = devHarness.slice(0, devHarness.indexOf('-- Regression 1:')) + `
+local function roundtrip(reply)
+  exchange_tick()
+  local r = jsonenv.decode(ex_body)
+  reply.ack_seq = r.seq
+  ex_cb(jsonenv.encode_compliant(reply), true, 200)
+  watchdog_tick()
+  return r
+end
+local function find_btn(root, text)
+  if root._text == text then return root end
+  for _, c in ipairs(root.children or {}) do
+    local hit = find_btn(c, text)
+    if hit then return hit end
+  end
+  return nil
+end
+local stop_btn = assert(find_btn(hud.controls.topright_root, "Stop"), "HUD Stop button must mount even without native_rl_host")
+stop_btn._onclick()
+local obs_after_stop = roundtrip({})
+assert(obs_after_stop.observation.native_rl.guard_stop_seq == 1, "observe() fallback must publish guard_stop_seq when native_rl_host failed to load")
+assert(obs_after_stop.observation.native_rl.guard_stop_reason == "stopped_by_hud")
+
+-- Unacknowledged command while ack_guard_stop_seq < 1 must be cancelled:
+roundtrip({
+  control = { bridge_id = "dev", owner_id = "task-unacked-fb", intent = "run", keep_defense = false },
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = 0 },
+  command = { id = "cmd-unacked-fb", owner_id = "task-unacked-fb", verb = "equip", args = { item_id = "42" } },
+})
+local obs_unacked = roundtrip({
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = 0 },
+})
+assert(obs_unacked.observation.local_control.owner_id == nil, "unacknowledged control must be rejected before ack")
+local saw_cancel = false
+for _, res in ipairs(obs_unacked.results or {}) do
+  if res.id == "cmd-unacked-fb" and res.status == "cancelled" then saw_cancel = true end
+end
+assert(saw_cancel, "unacknowledged command must be cancelled before ack")
+
+-- Once bridge acknowledges ack_guard_stop_seq == 1, guard_suppressed_seq must clear and
+-- subsequent ownership + gameplay commands MUST NOT be suppressed!
+roundtrip({
+  control = { bridge_id = "dev", owner_id = "task-recovered-fb", intent = "run", keep_defense = false },
+  native_rl_mode = { active = false, ambush_armed = false, ack_guard_stop_seq = 1 },
+  command = { id = "cmd-recovered-fb", owner_id = "task-recovered-fb", verb = "equip", args = { item_id = "42" } },
+})
+local obs_recovered = roundtrip({})
+assert(obs_recovered.observation.local_control.owner_id == "task-recovered-fb", "bridge ownership must recover after ack_guard_stop_seq without native_rl_host")
+for _, res in ipairs(obs_recovered.results or {}) do
+  assert(not (res.id == "cmd-recovered-fb" and res.status == "cancelled"), "gameplay command after ack_guard_stop_seq must not be cancelled when native_rl_host failed to load")
+end
+assert(obs_recovered.observation.active_command ~= nil and obs_recovered.observation.active_command.id == "cmd-recovered-fb", "gameplay command after ack_guard_stop_seq must execute normally when native_rl_host failed to load")
+FALLBACK_RECOVERY_OK = true
+`;
+  const L2 = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L2);
+  try {
+    for (const [n, v] of [
+      ['DST_JSON_SOURCE', jsonSource],
+      ['DST_SCRAPBOOK_SOURCE', Buffer.from(entries['scripts/screens/redux/scrapbookdata.lua']).toString('utf8')],
+      ['DEV_MODMAIN', readFileSync(join(project, 'mod/modmain.lua'), 'utf8')],
+      ['DEV_CONTROL', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
+      ['DEV_CATALOG_DATA', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
+      ['DEV_RUINS_ACTIONS', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
+      ['DEV_NATIVE_RL_HOST', 'error("simulated native_rl_host load failure")'],
+      ['DEV_BOSS', readFileSync(join(project, 'mod/scripts/dst_mcp/boss_router.lua'), 'utf8')],
+      ['DEV_MAP', readFileSync(join(project, 'mod/scripts/dst_mcp/ui_map_oracle.lua'), 'utf8')],
+      ['DEV_HUD', readFileSync(join(project, 'mod/scripts/dst_mcp/ui_combat_hud.lua'), 'utf8')],
+    ]) {
+      lua.lua_pushstring(L2, to_luastring(v));
+      lua.lua_setglobal(L2, to_luastring(n));
+    }
+    const st2 = lauxlib.luaL_dostring(L2, to_luastring(fallbackHarness));
+    const err2 = st2 === 0 ? null : to_jsstring(lua.lua_tostring(L2, -1));
+    assert.equal(st2, 0, `Fallback HUD Stop recovery test failed: ${err2}`);
+    lua.lua_getglobal(L2, to_luastring('FALLBACK_RECOVERY_OK'));
+    assert.equal(lua.lua_toboolean(L2, -1), true);
+  } finally {
+    lua.lua_close(L2);
   }
 });
 

@@ -119,6 +119,39 @@ class GuardianArenas(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             write_banks([first, second], self.root, 1)
 
+    def test_sealed_dir_and_flag_persist_sealed_marker_across_copies(self):
+        from sim.native_train.env import check_guardian_bank, is_verified_locked_test_bank
+
+        first = extract_room(self.fixture()[0])
+        second = extract_room(self.fixture(x=-2)[0])
+        sealed_dir = self.root / "sealed"
+        sealed_dir.mkdir()
+        write_banks([first, second], sealed_dir, 1)
+        sealed_val = sealed_dir / "val.json"
+        sealed_train = sealed_dir / "train.json"
+        val_data = json.loads(sealed_val.read_bytes())
+        train_data = json.loads(sealed_train.read_bytes())
+        self.assertTrue(val_data.get("sealed") is True, "sealed/val.json must persist sealed=true in JSON")
+        self.assertNotIn("sealed", train_data)
+
+        # Copying sealed/val.json to an unsealed directory must STILL enforce locked-test gating!
+        copied = self.root / "unsealed_copy" / "val.json"
+        copied.parent.mkdir()
+        copied.write_bytes(sealed_val.read_bytes())
+        with self.assertRaises(ValueError):
+            check_guardian_bank(copied, "val", allow_locked_test=False)
+        check_guardian_bank(copied, "val", allow_locked_test=True)
+        self.assertTrue(
+            is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(copied)}, True),
+            "copied sealed Guardian bank must remain classified as locked_test",
+        )
+
+        # Explicit sealed=True flag in a non-'sealed' directory also persists sealed=true
+        explicit_dir = self.root / "explicit_out"
+        explicit_dir.mkdir()
+        write_banks([first, second], explicit_dir, 1, sealed=True)
+        self.assertTrue(json.loads((explicit_dir / "val.json").read_bytes()).get("sealed") is True)
+
     def test_archive_retains_assignment_without_opening_test_sources(self):
         raw = self.root / "raw_gz" / "caves"
         raw.mkdir(parents=True)

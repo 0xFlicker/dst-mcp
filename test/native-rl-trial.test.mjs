@@ -847,6 +847,39 @@ assert(#http_reqs == 3, "timed-out activation must not send another /act")
 http_reqs[3].cb("{}", true, 200)
 assert(#rpcs == 0, "late reply after http_timeout disarm must not dispatch RPC")
 assert(native_rl.step == 0, "late reply must not advance step count")
+
+-- 8. Stale rejected ATTACK response (verb 1 or verb 2 on passive/unaggroed mob) MUST NOT
+--    issue StopWalking or clear native_rl.last_move!
+local passive_beefalo = {
+  GUID = 20, prefab = "beefalo",
+  IsValid = function() return true end,
+  HasTag = function(_, tg) return tg == "_combat" end,
+  Transform = { GetWorldPosition = function() return 4, 0, 0 end },
+  replica = { combat = { GetTarget = function() return nil end } },
+}
+GLOBAL.Ents[20] = passive_beefalo
+GLOBAL.ACTIONS = { ATTACK = { code = 7, canforce = true } }
+GLOBAL.RPC = { DirectWalking = 1, StopWalking = 2, LeftClick = 3, RightClick = 4 }
+native_rl.sync({ active = true, url = "http://127.0.0.1:8771/act", hz = 10, activation_id = "a4" })
+native_rl.last_move = 2
+sim_t = 3.0
+native_rl.tick()
+assert(#http_reqs == 4)
+GLOBAL.json.decode = function()
+  return { dispatch = { verb = 1, move_active = false, move_dir = 0, action_code = "ATTACK", target_guid = 20 } }
+end
+http_reqs[4].cb("{}", true, 200)
+assert(#rpcs == 0, "rejected verb=1 ATTACK on passive mob must NOT emit StopWalking or LeftClick")
+assert(native_rl.last_move == 2, "rejected verb=1 ATTACK must preserve native_rl.last_move")
+sim_t = 3.2
+native_rl.tick()
+assert(#http_reqs == 5)
+GLOBAL.json.decode = function()
+  return { dispatch = { verb = 2, move_active = false, move_dir = 0, action_code = "ATTACK", target_guid = 20 } }
+end
+http_reqs[5].cb("{}", true, 200)
+assert(#rpcs == 0, "rejected verb=2 ATTACK on passive mob must NOT emit StopWalking or RightClick")
+assert(native_rl.last_move == 2, "rejected verb=2 ATTACK must preserve native_rl.last_move")
 return "OK"
 `;
     const rc = lauxlib.luaL_dostring(L, to_luastring(script));
@@ -1073,6 +1106,7 @@ assert(rpcs[2].rpc == "UseItemFromInvTile" and rpcs[2].code == 12 and rpcs[2].it
 local boss = {
   GUID = 900, prefab = "minotaur",
   IsValid = function() return true end,
+  HasTag = function(_, tag) return tag == "epic" or tag == "hostile" or tag == "_combat" end,
   Transform = { GetWorldPosition = function() return 8, 0, 0 end },
 }
 ents_by_guid[900] = boss
@@ -1570,6 +1604,28 @@ assert(native_rl.revoked_status == "failed", "failed init must set revoked_statu
 assert(native_rl.last_receipt and native_rl.last_receipt.handoff_reason == "init_failed", "failed init must emit init_failed receipt")
 lua_engine_fail = false
 
+-- 1b. P2: Death animation alone (without replicated isdead/corpse tags) must NOT populate targets_confirmed_dead!
+local anim_only_mob = {
+  GUID = 909, prefab = "minotaur",
+  IsValid = function() return true end,
+  HasTag = function(_, tag) return tag == "hostile" or tag == "epic" end,
+  Transform = { GetWorldPosition = function() return 4, 0, 0 end, GetRotation = function() return 0 end },
+  Physics = { GetMotorVel = function() return 0, 0, 0 end },
+  AnimState = { GetCurrentAnimationFrame = function() return 5 end, IsCurrentAnimation = function(_, name) return name == "death" end },
+  entity = { IsVisible = function() return true end },
+  replica = { combat = { GetTarget = function() return player end } },
+}
+GLOBAL.Ents[909] = anim_only_mob
+native_rl.sync({ active = true, backend = "lua", activation_id = "act-anim-death", task_mode = 4, target_ids = { "909" } })
+assert(native_rl.active, "act-anim-death must activate")
+local snap_anim = native_rl.snapshot()
+assert(snap_anim.targets_alive == 1 and snap_anim.targets_defeated == 0 and #snap_anim.targets_confirmed_dead == 0,
+  "IsCurrentAnimation('death') alone must NOT confirm target death without replicated isdead/corpse tag")
+native_rl.stop("disarmed_by_bridge")
+assert(native_rl.last_receipt.targets_defeated == 0 and #native_rl.last_receipt.targets_confirmed_dead == 0,
+  "receipt must NOT include animation-only death in targets_confirmed_dead")
+GLOBAL.Ents[909] = nil
+
 -- 2. P1: mob_policy ("safe") blocks passive ambush, masks entity attackability, and blocks ATTACK RPC!
 native_rl.sync({ active = false, ambush_armed = true, backend = "http", hz = 12, url = "http://127.0.0.1:8775/act" })
 assert(native_rl.guard_backend == "http" and native_rl.guard_hz == 12 and native_rl.guard_url == "http://127.0.0.1:8775/act")
@@ -1624,6 +1680,120 @@ assert(pol1.p_death_5s == 0.05, "step 1 last_rl_policy must be isolated from reu
 assert(tel1.action.verb == 0 and tel1.policy.verb_probs[1] == 0.9, "step 1 telemetry must be isolated from reusable table mutation")
 native_rl.stop("threats_cleared")
 assert(native_rl.last_receipt.dropped_lights and #native_rl.last_receipt.dropped_lights == 1 and native_rl.last_receipt.dropped_lights[1].target_id == "55")
+local saved_seq = native_rl.last_receipt.seq
+-- Stale bridge heartbeat repeating the already-completed activation_id must NOT re-arm or clobber last_receipt!
+native_rl.sync({ active = true, backend = "lua", activation_id = "act-lua-1" })
+assert(native_rl.active == false, "stale sync for completed activation_id must not re-arm")
+assert(native_rl.last_receipt.seq == saved_seq and native_rl.last_receipt.handoff_reason == "threats_cleared", "stale sync must preserve completed receipt")
+
+-- 6. Passive ambient wildlife (non-hostile, non-aggroed, non-designated) must NOT expose ATTACK primary_action
+local gekko = mk_mob(205, "grassgekko", 3.0, false, false)
+gekko._tags.hostile = false
+world_ents = { player, spider, gekko }
+GLOBAL.Ents[202] = spider
+GLOBAL.Ents[205] = gekko
+native_rl.sync({ active = true, backend = "lua", activation_id = "act-passive-1", target_ids = {} })
+local snap_passive = native_rl.build_client_snapshot()
+local gekko_row, spider_row = nil, nil
+for _, e in ipairs(snap_passive.entities or {}) do
+  if e.guid == 205 then gekko_row = e end
+  if e.guid == 202 then spider_row = e end
+end
+assert(gekko_row and gekko_row.primary_action == nil, "passive grassgekko must not expose ATTACK")
+assert(spider_row and spider_row.primary_action == "ATTACK", "hostile spider must expose ATTACK")
+native_rl.sync({ active = true, backend = "lua", activation_id = "act-passive-1", target_ids = { "205" } })
+local snap_desig = native_rl.build_client_snapshot()
+local gekko_desig = nil
+for _, e in ipairs(snap_desig.entities or {}) do if e.guid == 205 then gekko_desig = e end end
+assert(gekko_desig and gekko_desig.primary_action == "ATTACK", "designated target must expose ATTACK even when passive")
+native_rl.stop("test_done")
+
+-- 7. Completed bridge activation A must stay retired across an interleaved local ambush encounter B
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-bridge-A" })
+assert(native_rl.active == true and native_rl.activation_id == "act-bridge-A")
+native_rl.stop("threats_cleared")
+assert(native_rl.completed_bridge_receipt and native_rl.completed_bridge_receipt.activation_id == "act-bridge-A")
+-- Now local ambush encounter B starts and finishes, replacing last_receipt!
+native_rl.sync({ active = true, origin = "ambush", backend = "lua", activation_id = "nrl-guard-B" })
+assert(native_rl.active == true and native_rl.activation_id == "nrl-guard-B")
+native_rl.stop("threats_cleared")
+assert(native_rl.last_receipt.activation_id == "nrl-guard-B")
+local snap_after_B = native_rl.snapshot()
+assert(snap_after_B.completed_bridge_receipt and snap_after_B.completed_bridge_receipt.activation_id == "act-bridge-A",
+  "completed_bridge_receipt must preserve bridge activation A after local encounter B")
+-- Stale bridge heartbeat repeating A with ambush_armed=true must NOT re-arm A OR undo manual revocation of B!
+native_rl.sync({ active = true, origin = "ambush", backend = "lua", activation_id = "nrl-guard-B2" })
+native_rl.revoke("Manual gameplay input took control")
+assert(native_rl.ambush_armed == false, "manual revocation must disarm ambush_armed")
+local manual_gs = native_rl.guard_stop_seq or 0
+assert(manual_gs >= 1 and native_rl.guard_stop_reason == "revoked", "manual revocation must advance guard_stop_seq with revoked")
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-bridge-A", ambush_armed = true })
+assert(native_rl.active == false, "stale heartbeat for bridge activation A must not re-arm after local encounter B")
+assert(native_rl.ambush_armed == false, "stale heartbeat for completed activation A must not re-enable ambush_armed after manual takeover")
+
+-- 7b. Idle passive guard (ambush_armed=true, active=false, no activation_id) revoked by manual input
+-- MUST stay disarmed across unacknowledged bridge heartbeats carrying ambush_armed=true OR new active=true!
+native_rl.sync({ active = false, origin = "bridge", backend = "lua", ambush_armed = true, ack_guard_stop_seq = manual_gs })
+assert(native_rl.ambush_armed == true and native_rl.active == false)
+native_rl.activation_id = nil
+local before_idle_rev_seq = native_rl.guard_stop_seq or 0
+native_rl.revoke("Manual gameplay input took control")
+assert(native_rl.ambush_armed == false)
+assert((native_rl.guard_stop_seq or 0) == before_idle_rev_seq + 1 and native_rl.guard_stop_reason == "revoked")
+native_rl.sync({ active = false, origin = "bridge", backend = "lua", ambush_armed = true, ack_guard_stop_seq = before_idle_rev_seq })
+assert(native_rl.ambush_armed == false, "unacknowledged bridge heartbeat must NOT re-arm passive guard after manual takeover")
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-unacked-after-manual", ambush_armed = true, ack_guard_stop_seq = before_idle_rev_seq })
+assert(native_rl.active == false and native_rl.ambush_armed == false, "unacknowledged bridge activation must NOT start after manual takeover")
+
+-- 8. dispatch_action must recheck passive target eligibility if target_ids changed while inference was in flight
+local before_dispatched = native_rl.actions_dispatched or 0
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-dispatch-guard", target_ids = {}, ack_guard_stop_seq = native_rl.guard_stop_seq })
+native_rl.dispatch_action({ dispatch = { verb = 1, action_code = "ATTACK", target_guid = 205, move_active = false } })
+native_rl.dispatch_action({ dispatch = { verb = 2, action_code = "ATTACK", target_guid = 205, move_active = false } })
+assert((native_rl.actions_dispatched or 0) == before_dispatched, "dispatch_action must reject stale ATTACK against undesignated passive grassgekko")
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-dispatch-guard", target_ids = { "205" } })
+native_rl.dispatch_action({ dispatch = { verb = 1, action_code = "ATTACK", target_guid = 205, move_active = false } })
+assert((native_rl.actions_dispatched or 0) == before_dispatched + 1, "dispatch_action must allow ATTACK once grassgekko is designated")
+
+-- 9. Explicit mob_policy "hostile" override (with target-over-prefab precedence) exposes ATTACK and dispatches RPC
+mob_policy = { prefabs = { grassgekko = "safe" }, targets = { ["205"] = "hostile" } }
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-policy-hostile", target_ids = {} })
+local snap_pol_hostile = native_rl.build_client_snapshot()
+local gekko_pol = nil
+for _, e in ipairs(snap_pol_hostile.entities or {}) do if e.guid == 205 then gekko_pol = e end end
+assert(gekko_pol and gekko_pol.is_hostile == true and gekko_pol.primary_action == "ATTACK",
+  "target-level hostile mob_policy must override prefab safe and expose ATTACK")
+local before_pol_disp = native_rl.actions_dispatched or 0
+native_rl.dispatch_action({ dispatch = { verb = 1, action_code = "ATTACK", target_guid = 205, move_active = false } })
+assert((native_rl.actions_dispatched or 0) == before_pol_disp + 1,
+  "dispatch_action must allow ATTACK for entity marked hostile by mob_policy")
+mob_policy = { prefabs = { beefalo = "safe" }, targets = {} }
+native_rl.stop("test_done")
+
+-- 10. fail_activation_init MUST emit zeroed receipt (never inheriting kills/steps/dropped_lights from prior encounter!)
+spider._tags.isdead = true
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-prior-win", target_ids = { "202" } })
+sim_t = sim_t + 0.1
+native_rl.tick()
+native_rl.stop("targets_defeated")
+assert(native_rl.last_receipt.targets_defeated == 1 and native_rl.last_receipt.steps >= 1, "prior encounter should record its own kill and steps")
+lua_engine_fail = true
+native_rl.lua_engine = nil
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-init-fail-isolated", target_ids = { "202" } })
+lua_engine_fail = false
+assert(native_rl.completed_bridge_receipt and native_rl.completed_bridge_receipt.activation_id == "act-init-fail-isolated")
+assert(native_rl.completed_bridge_receipt.handoff_reason == "init_failed")
+assert(native_rl.completed_bridge_receipt.steps == 0 and native_rl.completed_bridge_receipt.targets_defeated == 0,
+  "init_failed receipt must NOT inherit prior encounter steps or kills")
+assert(#(native_rl.completed_bridge_receipt.targets_confirmed_dead or {}) == 0 and #(native_rl.completed_bridge_receipt.dropped_lights or {}) == 0,
+  "init_failed receipt must have empty confirmed_dead and dropped_lights")
+
+-- 11. stop_native_rl normalizes control.lua death reason ("Player has no health") -> "player_dead"
+native_rl.sync({ active = true, origin = "bridge", backend = "lua", activation_id = "act-ctrl-death", target_ids = { "202" } })
+native_rl.stop("Player has no health")
+assert(native_rl.last_receipt and native_rl.last_receipt.handoff_reason == "player_dead",
+  "stop_native_rl must normalize 'Player has no health' to 'player_dead'")
+spider._tags.isdead = false
 return "OK"
 `;
     const rc = lauxlib.luaL_dostring(L, to_luastring(script));
@@ -1631,4 +1801,3177 @@ return "OK"
   } finally {
     lua.lua_close(L);
   }
+});
+
+test('GameBridge retires bridge activation A via completed_bridge_receipt and preserves its dropped lights even after local encounter B replaces last_receipt', async () => {
+  let now = 1000;
+  const bridge = new GameBridge({ clock: () => now });
+  const baseObs = (extra = {}) => ({
+    lifecycle: 'in_game',
+    world: { id: 'w-r2', shard: 'surface', day: 1, phase: 'day', isday: true },
+    player: {
+      prefab: 'wilson', x: 0, z: 0, facing: 0,
+      health: { current: 150, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+      controls_enabled: true, movement_prediction: false, in_light: true, light: 1.0,
+    },
+    inventory: {
+      equipped: {},
+      items: [
+        { item_id: '50', prefab: 'torch', finiteuses: 1, location: 'inventory' },
+        { item_id: '51', prefab: 'axe', finiteuses: 1, location: 'inventory' },
+        { item_id: '52', prefab: 'cutgrass', count: 4, location: 'inventory' },
+        { item_id: '53', prefab: 'twigs', count: 4, location: 'inventory' },
+      ],
+      counts: { torch: 1, axe: 1, cutgrass: 4, twigs: 4 },
+      free_slots: 11,
+    },
+    targets: [
+      { target_id: '301', prefab: 'evergreen', action: 'CHOP', product: 'log', x: 5, z: 0, distance: 5, approach: { reachable: true } },
+    ],
+    threats: [], mobs: [], structures: [], lights: [],
+    exploration_points: [{ x: 10, z: 0, passable: true }],
+    map_samples: [{ x: 0, z: 0, passable: true }, { x: 10, z: 0, passable: true }],
+    ...extra,
+  });
+  bridge.exchange({ session: 's1', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const task = bridge.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  assert.equal(task.status, 'running');
+  const armed = bridge.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, _allowActiveTask: true });
+  assert.equal(armed.active, true);
+  const actA = armed.activation_id;
+
+  // Bridge outage: A drops lantern 77 and completes locally (seq 1), then ambush B overwrites last_receipt (seq 2).
+  now += 200;
+  bridge.exchange({
+    session: 's1',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        last_receipt: { seq: 2, activation_id: 'nrl-guard-B', handoff_reason: 'threats_cleared', dropped_lights: [] },
+        completed_bridge_receipt: {
+          seq: 1,
+          activation_id: actA,
+          handoff_reason: 'targets_defeated',
+          dropped_lights: [{ target_id: '77', prefab: 'lantern', x: 12.5, z: -4.25 }],
+        },
+      },
+    }),
+  });
+  assert.equal(bridge.nativeRlMode.active, false, 'bridge must disarm activation A via completed_bridge_receipt');
+  assert.equal(bridge.nativeRlMode.activation_id, null, 'bridge must clear retired activation_id A');
+  assert.equal(bridge.tasks.active.memory.placed_lights.length, 1, 'bridge must retain dropped lantern from recovered activation A');
+  assert.equal(bridge.tasks.active.memory.placed_lights[0].target_id, '77');
+  bridge.tasks.finish(bridge.tasks.active, 'cancelled', 'cleanup');
+
+  // Revocation recovery across an outage + subsequent local HUD encounter B (which clears revoked_activation_id):
+  // Bridge MUST clear ambush_armed and cancel the active task so manual takeover is preserved!
+  const bridge2 = new GameBridge({ clock: () => now });
+  bridge2.exchange({ session: 's2', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const task2 = bridge2.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  assert.equal(task2.status, 'running');
+  const armed2 = bridge2.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  assert.equal(armed2.active, true);
+  assert.equal(bridge2.nativeRlMode.ambush_armed, true);
+  const actRevoked = armed2.activation_id;
+
+  now += 200;
+  bridge2.exchange({
+    session: 's2',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        revoked_activation_id: null,
+        last_receipt: { seq: 4, activation_id: 'nrl-hud-B', handoff_reason: 'threats_cleared', dropped_lights: [] },
+        completed_bridge_receipt: {
+          seq: 3,
+          activation_id: actRevoked,
+          handoff_reason: 'revoked',
+          dropped_lights: [],
+        },
+      },
+    }),
+  });
+  assert.equal(bridge2.nativeRlMode.active, false, 'bridge must disarm revoked activation A via completed_bridge_receipt');
+  assert.equal(bridge2.nativeRlMode.ambush_armed, false, 'recovering revoked activation A must clear ambush_armed to preserve manual takeover');
+  assert.equal(bridge2.tasks.active, null, 'recovering revoked activation A must cancel active survival task');
+
+  // init_failed recovery across an outage + subsequent local encounter B (which clears revoked_activation_id):
+  // Bridge MUST fail the owning task (fatal), clear ambush_armed, and NOT issue follow-up commands!
+  const bridge3 = new GameBridge({ clock: () => now });
+  bridge3.exchange({ session: 's3', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const task3 = bridge3.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  assert.equal(task3.status, 'running');
+  const armed3 = bridge3.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  const actFailed = armed3.activation_id;
+
+  now += 200;
+  const res3 = bridge3.exchange({
+    session: 's3',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        revoked_activation_id: null,
+        last_receipt: { seq: 6, activation_id: 'cm-boss-B', handoff_reason: 'threats_cleared', dropped_lights: [] },
+        completed_bridge_receipt: {
+          seq: 5,
+          activation_id: actFailed,
+          handoff_reason: 'init_failed',
+          last_error: 'lua backend unavailable',
+          dropped_lights: [],
+        },
+      },
+    }),
+  });
+  assert.equal(bridge3.nativeRlMode.active, false, 'bridge must disarm init_failed activation A');
+  assert.equal(bridge3.nativeRlMode.ambush_armed, false, 'recovering init_failed activation A must clear ambush_armed');
+  assert.equal(bridge3.tasks.status(task3.id).status, 'failed', 'recovering init_failed activation A must fail the owning task');
+  assert.equal(bridge3.tasks.status(task3.id).failure_kind, 'fatal');
+  assert.match(bridge3.tasks.status(task3.id).reason, /lua backend unavailable/);
+  assert.equal(bridge3.active, null, 'recovering init_failed activation A must cancel queued/running child action');
+  assert.equal(res3.command, null, 'failed task must not emit follow-up commands on recovery tick');
+
+  // Guard init_failed while task has an active child equip command:
+  // bridge MUST fail task, cancel this.active, and emit a scoped stop (never continuing equip)!
+  const bridge3b = new GameBridge({ clock: () => now });
+  bridge3b.exchange({ session: 's3b', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const task3b = bridge3b.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  now += 200;
+  const res3bStep = bridge3b.exchange({ session: 's3b', seq: 2, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  assert.ok(bridge3b.active && res3bStep.command?.verb === 'equip', 'gather task should dispatch child equip on seq 2');
+  const childId = bridge3b.active.id;
+  now += 200;
+  const res3b = bridge3b.exchange({
+    session: 's3b',
+    seq: 3,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        revoked_activation_id: null,
+        last_receipt: { seq: 10, activation_id: 'nrl-guard-1', handoff_reason: 'init_failed', last_error: 'guard init boom' },
+      },
+    }),
+  });
+  assert.equal(bridge3b.tasks.status(task3b.id).status, 'failed');
+  assert.equal(bridge3b.actions.get(childId).status, 'failed');
+  assert.equal(bridge3b.active?.verb, 'stop', 'running child equip must be replaced by an owner-scoped stop command');
+  assert.equal(bridge3b.active?.args?.action_id, undefined, 'fatal guard failure stop must release owner (not action-scoped owner_retained)');
+  assert.equal(bridge3b.active?.owner_id, task3b.id);
+  assert.equal(res3b.command?.verb, 'stop', 'running child equip must be stopped on client after guard init_failed');
+
+  // Live trial runner receipt matching must end immediately on completed_bridge_receipt even if
+  // a subsequent encounter B is active or later died (never attributing B's death to revoked A!).
+  const { matchActivationReceipt } = await import('../scripts/native-rl-trial.mjs');
+  const matched = matchActivationReceipt({
+    last_receipt: { seq: 2, activation_id: 'nrl-guard-B', handoff_reason: 'threats_cleared', steps: 5 },
+    completed_bridge_receipt: { seq: 1, activation_id: 'act-trial-A', handoff_reason: 'targets_defeated', steps: 42 },
+  }, 'act-trial-A');
+  assert.equal(matched?.activation_id, 'act-trial-A');
+  assert.equal(matched?.steps, 42);
+
+  let trialPollN = 0;
+  const agTrialScenario = resolveScenarios('ancient_guardian')[0];
+  const trialOutDir = await mkdtemp(join(tmpdir(), 'dst-nrl-trial-revoked-'));
+  try {
+    const trialRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          trialPollN += 1;
+          if (trialPollN === 1) {
+            return {
+              connected: true, session: 's-trial-rev', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-rev', lifecycle: 'ghost',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 0, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+              targets: [],
+              native_rl: {
+                active: true,
+                activation_id: 'nrl-guard-B',
+                last_receipt: { seq: 2, activation_id: 'nrl-guard-B', handoff_reason: 'player_died', steps: 5 },
+                completed_bridge_receipt: { seq: 1, activation_id: 'act-trial-rev', handoff_reason: 'revoked', steps: 17 },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-trial-rev' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'rev',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(trialRes.outcome, 'revoked', 'revoked activation A must NOT be attributed to subsequent encounter B death');
+    assert.equal(trialRes.receipt_matched, true);
+    assert.equal(trialRes.steps, 17);
+
+    // player_dead receipt MUST classify as 'death' even if the target also died simultaneously!
+    let deadPollN = 0;
+    const deadBothRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          deadPollN += 1;
+          if (deadPollN === 1) {
+            return {
+              connected: true, session: 's-trial-dead', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-dead', lifecycle: 'ghost',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 0, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-dead-both', handoff_reason: 'player_dead',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 30,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-dead-both' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'dead-both',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(deadBothRes.outcome, 'death', 'player_dead receipt must classify as death even when target also died');
+
+    // lag_compensation_not_confirmed_off receipt MUST classify as abort even if target died!
+    let lagPollN = 0;
+    const lagRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          lagPollN += 1;
+          if (lagPollN === 1) {
+            return {
+              connected: true, session: 's-trial-lag', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-lag', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-lag-abort', handoff_reason: 'lag_compensation_not_confirmed_off',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 12,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-lag-abort' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'lag-abort',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(lagRes.outcome, 'aborted_lag_compensation_not_off', 'lag_compensation_not_confirmed_off receipt must override kill counts');
+
+    // Delayed player_dead receipt arriving on the post-disarm poll MUST override a provisional 'victory'!
+    let delayedPollN = 0;
+    const delayedDeathRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          delayedPollN += 1;
+          if (delayedPollN === 1) {
+            return {
+              connected: true, session: 's-trial-delayed', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          if (delayedPollN === 2) {
+            // Target dies first before the next heartbeat delivers player_dead receipt!
+            return {
+              connected: true, session: 's-trial-delayed', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 5, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+                targets: [],
+                native_rl: { active: true, activation_id: 'act-delayed-death' },
+              },
+            };
+          }
+          // Post-disarm receipt poll delivers the activation-matched player_dead receipt!
+          return {
+            connected: true, session: 's-trial-delayed', lifecycle: 'ghost',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 0, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: { seq: 1, activation_id: 'act-delayed-death', handoff_reason: 'player_dead', steps: 40 },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-delayed-death' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'delayed-death',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(delayedDeathRes.outcome, 'death', 'delayed player_dead receipt on post-disarm poll must override provisional victory');
+    assert.equal(delayedDeathRes.receipt_matched, true);
+
+    // Timeout receipt containing confirmed kills of all tracked targets (while Wilson lives) MUST score 'victory'!
+    let toWinPollN = 0;
+    const toWinRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          toWinPollN += 1;
+          if (toWinPollN === 1) {
+            return {
+              connected: true, session: 's-trial-towin', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-towin', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 120, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-timeout-win', handoff_reason: 'timeout',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 120,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-timeout-win' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'timeout-win',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(toWinRes.outcome, 'victory', 'timeout receipt with all tracked targets confirmed dead must score victory');
+
+    // Delayed timeout receipt confirming all tracked targets dead arriving on post-disarm poll after a
+    // provisional ghost (from subsequent encounter B) MUST classify as 'victory', matching the polling loop!
+    let delayedWinPollN = 0;
+    const delayedWinRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          delayedWinPollN += 1;
+          if (delayedWinPollN === 1) {
+            return {
+              connected: true, session: 's-trial-delwin', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          if (delayedWinPollN === 2) {
+            // Provisional ghost arrives before activation A's completed_bridge_receipt is surfaced.
+            return {
+              connected: true, session: 's-trial-delwin', lifecycle: 'ghost',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 0, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+                targets: [],
+                native_rl: { active: false },
+              },
+            };
+          }
+          // Post-disarm poll delivers activation A's timeout receipt confirming all tracked targets dead!
+          return {
+            connected: true, session: 's-trial-delwin', lifecycle: 'ghost',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 0, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                completed_bridge_receipt: {
+                  seq: 1, activation_id: 'act-delayed-win', handoff_reason: 'timeout',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 90,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-delayed-win' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'delayed-win',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(delayedWinRes.outcome, 'victory', 'delayed timeout receipt with confirmed target kills must classify identically to polling loop');
+    assert.equal(delayedWinRes.receipt_matched, true);
+
+    // Observed Lag Compensation ON abort MUST NOT be upgraded to 'victory' by a late disarmed_by_bridge receipt with kills!
+    let lagDelayedPollN = 0;
+    const lagDelayedRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          lagDelayedPollN += 1;
+          if (lagDelayedPollN === 1) {
+            return {
+              connected: true, session: 's-trial-lagdel', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          if (lagDelayedPollN === 2) {
+            // Movement prediction enabled mid-trial -> polling loop aborts!
+            return {
+              connected: true, session: 's-trial-lagdel', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+                native_rl: { active: true, activation_id: 'act-lag-delayed' },
+              },
+            };
+          }
+          // Post-disarm receipt reports disarmed_by_bridge + dead target: MUST keep lag-comp abort!
+          return {
+            connected: true, session: 's-trial-lagdel', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-lag-delayed', handoff_reason: 'disarmed_by_bridge',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 15,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-lag-delayed' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'lag-delayed',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(lagDelayedRes.outcome, 'aborted_lag_compensation_not_off', 'late disarmed_by_bridge receipt with kills must not override lag-comp abort');
+    assert.equal(lagDelayedRes.receipt_matched, true);
+
+    // First-poll disarmed_by_bridge receipt arriving alongside movement_prediction: true + kills MUST still abort!
+    let lagFirstPollN = 0;
+    const lagFirstPollRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          lagFirstPollN += 1;
+          if (lagFirstPollN === 1) {
+            return {
+              connected: true, session: 's-trial-lag1', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          // Bridge already saw movement_prediction: true and disarmed before trial's first poll!
+          return {
+            connected: true, session: 's-trial-lag1', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                completed_bridge_receipt: {
+                  seq: 1, activation_id: 'act-lag-first-poll', handoff_reason: 'disarmed_by_bridge',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 9,
+                },
+                last_receipt: {
+                  seq: 1, activation_id: 'act-lag-first-poll', handoff_reason: 'disarmed_by_bridge',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 9,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-lag-first-poll' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'lag-first-poll',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(lagFirstPollRes.outcome, 'aborted_lag_compensation_not_off', 'first-poll disarmed_by_bridge + movement_prediction:true must abort instead of scoring victory');
+    assert.equal(lagFirstPollRes.receipt_matched, true);
+
+    // Completed bridge activation A (targets_defeated) MUST NOT be poisoned by a later unrelated encounter B turning on Lag Comp!
+    let supersededLagPollN = 0;
+    const supersededLagRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          supersededLagPollN += 1;
+          if (supersededLagPollN === 1) {
+            return {
+              connected: true, session: 's-trial-lag-sup', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-lag-sup', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: false,
+                completed_bridge_receipt: {
+                  seq: 1, activation_id: 'act-A-clean-win', handoff_reason: 'targets_defeated',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 31,
+                },
+                last_receipt: {
+                  seq: 2, activation_id: 'act-B-later', handoff_reason: 'lag_compensation_not_confirmed_off',
+                  steps: 2,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-A-clean-win' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'lag-superseded',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(supersededLagRes.outcome, 'victory', 'older completed_bridge_receipt A must not be poisoned by later encounter B lag-comp state');
+
+    // Completed activation A (timeout receipt confirming all targets dead) while a NEWER activation B
+    // is currently active (with no receipt of its own yet!) and has movement_prediction: true:
+    // B's live movement_prediction MUST NOT poison A's confirmed victory!
+    let activeSupersededPollN = 0;
+    const activeSupersededRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          activeSupersededPollN += 1;
+          if (activeSupersededPollN === 1) {
+            return {
+              connected: true, session: 's-trial-lag-act-sup', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-lag-act-sup', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: true }],
+              targets: [],
+              native_rl: {
+                active: true,
+                activation_id: 'act-B-currently-running',
+                completed_bridge_receipt: {
+                  seq: 1, activation_id: 'act-A-timeout-win', handoff_reason: 'timeout',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 45,
+                },
+                last_receipt: {
+                  seq: 1, activation_id: 'act-A-timeout-win', handoff_reason: 'timeout',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['777'],
+                  steps: 45,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-A-timeout-win' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'lag-active-superseded',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(activeSupersededRes.outcome, 'victory', 'newer active encounter B with movement_prediction:true must not poison completed A timeout-win receipt');
+
+    // Init-time lag-comp rejection (init_failed arriving while movement_prediction: true) MUST classify as aborted_lag_compensation_not_off!
+    let initLagPollN = 0;
+    const initLagRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          initLagPollN += 1;
+          if (initLagPollN === 1) {
+            return {
+              connected: true, session: 's-trial-init-lag', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-init-lag', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: true, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-init-lag', handoff_reason: 'init_failed',
+                  last_error: 'native_rl requires confirmed Lag Compensation OFF',
+                  steps: 0,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-init-lag' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'init-lag',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(initLagRes.outcome, 'aborted_lag_compensation_not_off', 'init_failed alongside movement_prediction:true must classify as aborted_lag_compensation_not_off');
+
+    // Unrelated target ID 888 killed while originally tracked Guardian ID 777 is still alive MUST NOT score victory!
+    let wrongIdPollN = 0;
+    const wrongIdRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          wrongIdPollN += 1;
+          if (wrongIdPollN === 1) {
+            return {
+              connected: true, session: 's-trial-wrongid', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-wrongid', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-wrong-id', handoff_reason: 'timeout',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['888'],
+                  steps: 20,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-wrong-id' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'wrong-id',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(wrongIdRes.outcome, 'timeout', 'killing unrelated target ID 888 must not score victory for tracked ID 777');
+
+    // Even a targets_defeated receipt confirming only unrelated ID 888 MUST NOT score victory!
+    let wrongDefeatedN = 0;
+    const wrongDefeatedRes = await executeLiveTrialCase({
+      callTool: async (name, args) => {
+        if (name === 'dst_observe') {
+          wrongDefeatedN += 1;
+          if (wrongDefeatedN === 1) {
+            return {
+              connected: true, session: 's-trial-wrongdef', lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'caves', id: 'c-1' },
+                player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+                mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+                targets: [],
+              },
+            };
+          }
+          return {
+            connected: true, session: 's-trial-wrongdef', lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'caves', id: 'c-1' },
+              player: { x: 0, z: 0, movement_prediction: false, health: { current: 150, max: 150 } },
+              mobs: [{ prefab: 'minotaur', target_id: '777', dead: false }],
+              targets: [],
+              native_rl: {
+                active: false,
+                last_receipt: {
+                  seq: 1, activation_id: 'act-wrong-def', handoff_reason: 'targets_defeated',
+                  targets_total: 1, targets_defeated: 1, targets_alive: 0, targets_confirmed_dead: ['888'],
+                  steps: 15,
+                },
+              },
+            },
+          };
+        }
+        if (name === 'dst_native_rl_mode' && args.active) return { active: true, activation_id: 'act-wrong-def' };
+        return { ok: true };
+      },
+      scenario: agTrialScenario,
+      policyBase: 'http://127.0.0.1:8771',
+      policyPort: 8771,
+      hz: 10,
+      timeoutSec: 10,
+      outDir: trialOutDir,
+      stamp: 'wrong-defeated',
+      pollIntervalMs: 1,
+      resetPolicy: async () => {},
+    });
+    assert.equal(wrongDefeatedRes.outcome, 'unconfirmed_targets', 'targets_defeated for unrelated ID 888 must not score victory for tracked ID 777');
+  } finally {
+    await rm(trialOutDir, { recursive: true, force: true });
+  }
+
+  // Completed bridge activation A recovered on a ghost heartbeat (after subsequent encounter B killed Wilson):
+  // Bridge must complete A's inline decision as succeeded WITH A's receipt AND still disarm ambush_armed/control!
+  const completedDecisions = [];
+  const bridgeGhost = new GameBridge({ clock: () => now });
+  const origComplete = bridgeGhost.decisions.completeInline.bind(bridgeGhost.decisions);
+  bridgeGhost.decisions.completeInline = (refType, refId, payload) => {
+    completedDecisions.push({ refType, refId, payload });
+    return origComplete(refType, refId, payload);
+  };
+  bridgeGhost.exchange({ session: 's-ghost', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const armedGhost = bridgeGhost.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true });
+  now += 200;
+  bridgeGhost.exchange({
+    session: 's-ghost',
+    seq: 2,
+    lifecycle: 'ghost',
+    results: [],
+    observation: baseObs({
+      lifecycle: 'ghost',
+      player: {
+        prefab: 'wilson', x: 0, z: 0, facing: 0,
+        health: { current: 0, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+        controls_enabled: true, movement_prediction: false, in_light: true, light: 1.0,
+      },
+      native_rl: {
+        active: false,
+        last_receipt: { seq: 2, activation_id: 'nrl-guard-B', handoff_reason: 'player_dead', steps: 5 },
+        completed_bridge_receipt: { seq: 1, activation_id: armedGhost.activation_id, handoff_reason: 'targets_defeated', steps: 22 },
+      },
+    }),
+  });
+  assert.equal(bridgeGhost.nativeRlMode.active, false);
+  assert.equal(bridgeGhost.nativeRlMode.ambush_armed, false, 'ghost heartbeat must still disarm ambush_armed');
+  const recA = completedDecisions.find(d => d.refType === 'native_rl' && d.refId === armedGhost.activation_id);
+  assert.ok(recA, 'activation A inline decision must be completed on ghost recovery');
+  assert.equal(recA.payload.status, 'succeeded', 'completed activation A must keep succeeded status even when encounter B later died');
+  assert.equal(recA.payload.receipt?.activation_id, armedGhost.activation_id);
+  assert.equal(recA.payload.receipt?.steps, 22);
+
+  // Explicit dst_stop queued during active RL must NOT be cancelled when RL revokes on the next heartbeat!
+  const bridgeStop = new GameBridge({ clock: () => now });
+  bridgeStop.exchange({
+    session: 's-stop', seq: 1, lifecycle: 'in_game', results: [],
+    observation: baseObs({ native_rl: { active: true, activation_id: 'nrl-guard-live' } }),
+  });
+  const stopJob = bridgeStop.command('stop', { expected_session: 's-stop' });
+  now += 100;
+  const stopRes = bridgeStop.exchange({
+    session: 's-stop', seq: 2, lifecycle: 'in_game', results: [],
+    observation: baseObs({
+      native_rl: { active: false, revoked_activation_id: 'nrl-guard-live', revoked_reason: 'Manual takeover' },
+    }),
+  });
+  assert.equal(bridgeStop.actions.get(stopJob.id).status, 'running', 'explicit dst_stop must not be cancelled by RL revocation');
+  assert.equal(stopRes.command?.verb, 'stop');
+
+  // Terminal child result delivered in the same heartbeat as guard init_failed must keep its succeeded status!
+  const bridgeTerm = new GameBridge({ clock: () => now });
+  bridgeTerm.exchange({ session: 's-term', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskTerm = bridgeTerm.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  now += 100;
+  const stepTerm = bridgeTerm.exchange({ session: 's-term', seq: 2, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  assert.equal(stepTerm.command?.verb, 'equip');
+  const eqId = stepTerm.command.id;
+  now += 100;
+  const resTerm = bridgeTerm.exchange({
+    session: 's-term',
+    seq: 3,
+    lifecycle: 'in_game',
+    results: [{ id: eqId, status: 'succeeded', result: { equipped: true } }],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        last_receipt: { seq: 11, activation_id: 'nrl-guard-term', handoff_reason: 'init_failed', last_error: 'guard boom' },
+      },
+    }),
+  });
+  assert.equal(bridgeTerm.actions.get(eqId).status, 'succeeded', 'delivered terminal equip result must remain succeeded');
+  assert.deepEqual(bridgeTerm.actions.get(eqId).result, { equipped: true });
+  assert.equal(bridgeTerm.tasks.status(taskTerm.id).status, 'failed');
+  assert.equal(resTerm.command, null, 'already-completed equip must not trigger a bogus stop command');
+
+  // Completed cave move_to delivered alongside guard init_failed MUST preserve its succeeded result
+  // WITHOUT restoring guardOwner / keep_defense on the failed task!
+  const bridgeCaveWalk = new GameBridge({ clock: () => now });
+  const caveObs = (extra = {}) => baseObs({
+    world: { id: 'c-walk-1', shard: 'caves', day: 2, phase: 'day', isday: true },
+    inventory: {
+      equipped: { hands: { item_id: '50', prefab: 'lantern', fuel: 0.9, location: 'equipped' } },
+      items: [
+        { item_id: '51', prefab: 'axe', finiteuses: 1, location: 'inventory' },
+        { item_id: '52', prefab: 'cutgrass', count: 4, location: 'inventory' },
+        { item_id: '53', prefab: 'twigs', count: 4, location: 'inventory' },
+        { item_id: '54', prefab: 'torch', finiteuses: 1, location: 'inventory' },
+      ],
+      counts: { lantern: 1, torch: 1, axe: 1, cutgrass: 4, twigs: 4 },
+      free_slots: 11,
+    },
+    targets: [],
+    ...extra,
+  });
+  bridgeCaveWalk.exchange({ session: 's-cwalk', seq: 1, lifecycle: 'in_game', observation: caveObs(), results: [] });
+  const taskCW = bridgeCaveWalk.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const moveJob = bridgeCaveWalk.command('move_to', { x: 10, z: 0 }, { taskId: taskCW.id });
+  bridgeCaveWalk.tasks.active.child = moveJob.id;
+  now += 100;
+  bridgeCaveWalk.exchange({ session: 's-cwalk', seq: 2, lifecycle: 'in_game', observation: caveObs(), results: [] });
+  now += 100;
+  const cwRes = bridgeCaveWalk.exchange({
+    session: 's-cwalk',
+    seq: 3,
+    lifecycle: 'in_game',
+    results: [{ id: moveJob.id, status: 'succeeded', result: { arrived: true } }],
+    observation: caveObs({
+      native_rl: {
+        active: false,
+        last_receipt: { seq: 12, activation_id: 'nrl-guard-cw', handoff_reason: 'init_failed', last_error: 'cave guard boom' },
+      },
+    }),
+  });
+  assert.equal(bridgeCaveWalk.actions.get(moveJob.id).status, 'succeeded', 'delivered cave walk result must stay succeeded');
+  assert.equal(bridgeCaveWalk.tasks.status(taskCW.id).status, 'failed');
+  assert.equal(bridgeCaveWalk.guardOwner, null, 'completed cave walk on revoked/failed heartbeat must NOT restore guardOwner');
+  assert.equal(cwRes.control?.keep_defense, false, 'failed task must NOT keep defense armed via restored guardOwner');
+
+  // Guard init_failed combined with survivor death (ghost / 0 HP) MUST classify the owning survival task
+  // as failure_kind='death' (never masking death as 'fatal') while preserving the guard's init_failed receipt!
+  const bridgeGuardDeath = new GameBridge({ clock: () => now });
+  bridgeGuardDeath.exchange({ session: 's-gd', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskGD = bridgeGuardDeath.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  now += 200;
+  bridgeGuardDeath.exchange({
+    session: 's-gd',
+    seq: 2,
+    lifecycle: 'ghost',
+    results: [],
+    observation: baseObs({
+      lifecycle: 'ghost',
+      player: {
+        prefab: 'wilson', x: 0, z: 0, facing: 0,
+        health: { current: 0, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+        controls_enabled: true, movement_prediction: false, in_light: true, light: 1.0,
+      },
+      local_control: { revoked_owner_id: taskGD.id, revoked_status: 'failed', revoked_reason: 'Player has no health' },
+      native_rl: {
+        active: false,
+        last_receipt: { seq: 15, activation_id: 'nrl-guard-gd', handoff_reason: 'init_failed', last_error: 'guard init failed' },
+      },
+    }),
+  });
+  assert.equal(bridgeGuardDeath.tasks.status(taskGD.id).status, 'failed');
+  assert.equal(bridgeGuardDeath.tasks.status(taskGD.id).failure_kind, 'death', 'survivor death alongside guard init_failed must classify task as death');
+  assert.equal(bridgeGuardDeath.lastNativeRlReceipt?.handoff_reason, 'init_failed', 'guard failure receipt must still be preserved');
+
+  // Revoked bridge activation A followed by an UNRELATED HUD activation B that failed init:
+  // Bridge must NOT misattribute B's revoked_status="failed" to A's cancelled task!
+  const bridge4 = new GameBridge({ clock: () => now });
+  bridge4.exchange({ session: 's4', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const task4 = bridge4.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const armed4 = bridge4.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  now += 200;
+  bridge4.exchange({
+    session: 's4',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        revoked_activation_id: 'nrl-hud-B',
+        revoked_status: 'failed',
+        revoked_reason: 'HUD backend weights missing',
+        last_receipt: { seq: 8, activation_id: 'nrl-hud-B', handoff_reason: 'init_failed', last_error: 'HUD backend weights missing' },
+        completed_bridge_receipt: {
+          seq: 7,
+          activation_id: armed4.activation_id,
+          handoff_reason: 'revoked',
+          dropped_lights: [],
+        },
+      },
+    }),
+  });
+  assert.equal(bridge4.nativeRlMode.active, false);
+  assert.equal(bridge4.nativeRlMode.ambush_armed, false);
+  assert.equal(bridge4.tasks.status(task4.id).status, 'cancelled', 'revoked bridge activation A must cancel task even if unrelated HUD activation B later failed');
+  assert.equal(bridge4.tasks.status(task4.id).failure_kind, null);
+  assert.doesNotMatch(bridge4.tasks.status(task4.id).reason, /HUD backend weights missing/);
+
+  // Disconnect / failed observation without player telemetry MUST disarm with lifecycle_or_observation_changed,
+  // NOT lag_compensation_not_confirmed_off!
+  const disconnectDecisions = [];
+  const bridgeDisc = new GameBridge({ clock: () => now });
+  const origDiscComplete = bridgeDisc.decisions.completeInline.bind(bridgeDisc.decisions);
+  bridgeDisc.decisions.completeInline = (refType, refId, payload) => {
+    disconnectDecisions.push({ refType, refId, payload });
+    return origDiscComplete(refType, refId, payload);
+  };
+  bridgeDisc.exchange({ session: 's-disc', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const armedDisc = bridgeDisc.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true });
+  now += 200;
+  bridgeDisc.exchange({
+    session: 's-disc',
+    seq: 2,
+    lifecycle: 'frontend',
+    results: [],
+    observation: { lifecycle: 'frontend', observation_failed: false },
+  });
+  assert.equal(bridgeDisc.nativeRlMode.active, false);
+  assert.equal(bridgeDisc.nativeRlMode.ambush_armed, false);
+  const discRec = disconnectDecisions.find(d => d.refType === 'native_rl' && d.refId === armedDisc.activation_id);
+  assert.ok(discRec, 'disconnect must complete inline native_rl decision');
+  assert.equal(discRec.payload.error, 'lifecycle_or_observation_changed', 'disconnect without player telemetry must NOT misreport lag_compensation_not_confirmed_off');
+
+  // Observed Lag Compensation ON one heartbeat BEFORE Lua emits lag_compensation_not_confirmed_off:
+  // Bridge MUST immediately disarm active + ambush_armed, fail the active task, and NOT dispatch equip!
+  const bridgeLagRace = new GameBridge({ clock: () => now });
+  bridgeLagRace.exchange({ session: 's-lagrace', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskLagRace = bridgeLagRace.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const armedLagRace = bridgeLagRace.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  now += 200;
+  const lagRaceRes = bridgeLagRace.exchange({
+    session: 's-lagrace',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      player: {
+        prefab: 'wilson', x: 0, z: 0, facing: 0,
+        health: { current: 150, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+        controls_enabled: true, movement_prediction: true, in_light: true, light: 1.0,
+      },
+      native_rl: { active: true, activation_id: armedLagRace.activation_id },
+    }),
+  });
+  assert.equal(bridgeLagRace.nativeRlMode.active, false, 'observed Lag Comp ON must disarm active immediately');
+  assert.equal(bridgeLagRace.nativeRlMode.ambush_armed, false, 'observed Lag Comp ON must clear ambush_armed immediately');
+  assert.equal(bridgeLagRace.tasks.status(taskLagRace.id).status, 'failed', 'observed Lag Comp ON must fail owning task immediately');
+  assert.notEqual(lagRaceRes.command?.verb, 'equip', 'failed task must NOT dispatch equip after Lag Comp turns ON');
+
+  // Bridge activation A manually revoked during a transport gap, followed by an unrelated HUD
+  // encounter B encountering movement_prediction: true:
+  // Bridge MUST preserve A's manual-takeover 'cancelled' task outcome (not 'failed'/'fatal')
+  // while STILL clearing ambush_armed and disarming unsafe control!
+  const bridgeRevHudLag = new GameBridge({ clock: () => now });
+  bridgeRevHudLag.exchange({ session: 's-rev-hudlag', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskRevHudLag = bridgeRevHudLag.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const armedRevHudLag = bridgeRevHudLag.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  now += 200;
+  bridgeRevHudLag.exchange({
+    session: 's-rev-hudlag',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      player: {
+        prefab: 'wilson', x: 0, z: 0, facing: 0,
+        health: { current: 150, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+        controls_enabled: true, movement_prediction: true, in_light: true, light: 1.0,
+      },
+      native_rl: {
+        active: false,
+        revoked_activation_id: 'cm-hud-B',
+        revoked_status: 'failed',
+        revoked_reason: 'native_rl requires confirmed Lag Compensation OFF',
+        last_receipt: {
+          seq: 2, activation_id: 'cm-hud-B', handoff_reason: 'lag_compensation_not_confirmed_off',
+          last_error: 'native_rl requires confirmed Lag Compensation OFF', steps: 0,
+        },
+        completed_bridge_receipt: {
+          seq: 1, activation_id: armedRevHudLag.activation_id, handoff_reason: 'revoked', steps: 11,
+        },
+      },
+    }),
+  });
+  assert.equal(bridgeRevHudLag.nativeRlMode.active, false);
+  assert.equal(bridgeRevHudLag.nativeRlMode.ambush_armed, false, 'unsafe ambush_armed must still be cleared');
+  assert.equal(bridgeRevHudLag.tasks.status(taskRevHudLag.id).status, 'cancelled', 'manually revoked bridge activation A must keep cancelled outcome even if later HUD B hit Lag Comp ON');
+  assert.equal(bridgeRevHudLag.tasks.status(taskRevHudLag.id).failure_kind, null);
+
+  // Successful bridge receipt (threats_cleared) arriving alongside movement_prediction: true:
+  // Bridge MUST preserve the combat receipt as 'succeeded' AND STILL fail/stop the owning
+  // survival task (and NOT dispatch equip) so automation never continues with Lag Comp ON!
+  const clearedLagDecisions = [];
+  const bridgeClearLag = new GameBridge({ clock: () => now });
+  const origClearComplete = bridgeClearLag.decisions.completeInline.bind(bridgeClearLag.decisions);
+  bridgeClearLag.decisions.completeInline = (refType, refId, payload) => {
+    clearedLagDecisions.push({ refType, refId, payload });
+    return origClearComplete(refType, refId, payload);
+  };
+  bridgeClearLag.exchange({ session: 's-clear-lag', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskClearLag = bridgeClearLag.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const armedClearLag = bridgeClearLag.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  now += 200;
+  const clearLagRes = bridgeClearLag.exchange({
+    session: 's-clear-lag',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      player: {
+        prefab: 'wilson', x: 0, z: 0, facing: 0,
+        health: { current: 150, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+        controls_enabled: true, movement_prediction: true, in_light: true, light: 1.0,
+      },
+      native_rl: {
+        active: false,
+        last_receipt: { seq: 1, activation_id: armedClearLag.activation_id, handoff_reason: 'threats_cleared', steps: 14 },
+        completed_bridge_receipt: { seq: 1, activation_id: armedClearLag.activation_id, handoff_reason: 'threats_cleared', steps: 14 },
+      },
+    }),
+  });
+  const clearRec = clearedLagDecisions.find(d => d.refType === 'native_rl' && d.refId === armedClearLag.activation_id);
+  assert.ok(clearRec && clearRec.payload.status === 'succeeded', 'successful threats_cleared receipt must keep succeeded inline decision attribution');
+  assert.equal(bridgeClearLag.nativeRlMode.active, false);
+  assert.equal(bridgeClearLag.nativeRlMode.ambush_armed, false, 'unsafe ambush_armed must be cleared');
+  assert.equal(bridgeClearLag.tasks.status(taskClearLag.id).status, 'failed', 'owning task must fail immediately when movement_prediction is ON after threats_cleared');
+  assert.notEqual(clearLagRes.command?.verb, 'equip', 'owning task must NOT dispatch equip with Lag Comp ON');
+
+  // Explicit HUD Stop button (handoff_reason: 'stopped_by_hud') MUST revoke ownership, clear ambush_armed,
+  // log the inline decision as 'cancelled' (not 'failed' in _onTrace!), cancel the owning survival task
+  // AND any running native child action (queueing a scoped stop), and ensure the next exchange does NOT re-arm ambush_armed!
+  const hudStopDecisions = [];
+  const bridgeHudStop = new GameBridge({ clock: () => now });
+  const origHudComplete = bridgeHudStop.decisions.completeInline.bind(bridgeHudStop.decisions);
+  bridgeHudStop.decisions.completeInline = (refType, refId, payload) => {
+    hudStopDecisions.push({ refType, refId, payload });
+    return origHudComplete(refType, refId, payload);
+  };
+  bridgeHudStop.exchange({ session: 's-hudstop', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskHudStop = bridgeHudStop.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const equipStep = bridgeHudStop.exchange({ session: 's-hudstop', seq: 2, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  assert.equal(equipStep.command?.verb, 'equip');
+  const equipIdHud = equipStep.command.id;
+  const armedHudStop = bridgeHudStop.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  now += 200;
+  const hudStopRes = bridgeHudStop.exchange({
+    session: 's-hudstop',
+    seq: 3,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        last_receipt: { seq: 1, activation_id: armedHudStop.activation_id, handoff_reason: 'stopped_by_hud', steps: 6 },
+        completed_bridge_receipt: { seq: 1, activation_id: armedHudStop.activation_id, handoff_reason: 'stopped_by_hud', steps: 6 },
+      },
+    }),
+  });
+  const firstHudDecision = hudStopDecisions.find(d => d.refType === 'native_rl' && d.refId === armedHudStop.activation_id);
+  assert.ok(firstHudDecision, 'HUD Stop must complete native_rl inline decision');
+  assert.equal(firstHudDecision.payload.status, 'cancelled', 'first receipt handler (_onTrace) must record stopped_by_hud as cancelled, not failed');
+  assert.equal(bridgeHudStop.nativeRlMode.active, false);
+  assert.equal(bridgeHudStop.nativeRlMode.ambush_armed, false, 'HUD Stop receipt must clear bridge ambush_armed');
+  assert.equal(hudStopRes.native_rl_mode.ambush_armed, false, 'next exchange payload must NOT re-arm ambush_armed after HUD Stop');
+  assert.equal(bridgeHudStop.actions.get(equipIdHud).status, 'cancelled', 'HUD Stop must cancel running child action');
+  assert.equal(hudStopRes.command?.verb, 'stop', 'HUD Stop must queue scoped stop to clear any suspended client work');
+  assert.equal(bridgeHudStop.tasks.status(taskHudStop.id).status, 'cancelled', 'HUD Stop must cancel owning survival task');
+  assert.equal(bridgeHudStop.tasks.status(taskHudStop.id).failure_kind, null);
+
+  // Guard-only HUD Stop AND HUD-origin cm-* combat stop (ambush_armed=true, active=false, no bridge activation)
+  // emitting guard_stop_seq MUST disarm bridge ambush_armed while preserving any completed bridge receipt!
+  const bridgeGuardOnlyStop = new GameBridge({ clock: () => now });
+  bridgeGuardOnlyStop.exchange({ session: 's-gstop', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  bridgeGuardOnlyStop.armNativeRlBackend('lua', { ambushArmed: true });
+  assert.equal(bridgeGuardOnlyStop.nativeRlMode.ambush_armed, true);
+  now += 200;
+  const gStopRes = bridgeGuardOnlyStop.exchange({
+    session: 's-gstop',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        guard_stop_seq: 1,
+        guard_stop_reason: 'stopped_by_hud',
+        last_receipt: { seq: 2, activation_id: 'cm-evade_and_escape-1', handoff_reason: 'stopped_by_hud', steps: 3 },
+      },
+    }),
+  });
+  assert.equal(bridgeGuardOnlyStop.nativeRlMode.ambush_armed, false, 'HUD-origin or guard-only HUD Stop must clear bridge ambush_armed via guard_stop_seq');
+  assert.equal(gStopRes.native_rl_mode.ambush_armed, false, 'next exchange must keep ambush_armed=false');
+  assert.equal(gStopRes.native_rl_mode.ack_guard_stop_seq, 1, 'exchange must echo ack_guard_stop_seq');
+
+  // Fresh guard_stop_seq arriving while a newly queued move_to has not yet acquired a Lua owner
+  // MUST cancel the queued command and return command: null, control.intent: 'release'!
+  const bridgeQueuedStop = new GameBridge({ clock: () => now });
+  bridgeQueuedStop.exchange({ session: 's-qstop', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  bridgeQueuedStop.armNativeRlBackend('lua', { ambushArmed: true });
+  const queuedMove = bridgeQueuedStop.command('move_to', { x: 4, z: 0 });
+  now += 200;
+  const qStopRes = bridgeQueuedStop.exchange({
+    session: 's-qstop',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        guard_stop_seq: 1,
+        guard_stop_reason: 'stopped_by_hud',
+      },
+    }),
+  });
+  assert.equal(bridgeQueuedStop.actions.get(queuedMove.id).status, 'cancelled', 'fresh guard_stop_seq must cancel queued move_to before dispatch');
+  assert.equal(qStopRes.command, null, 'fresh guard_stop_seq must NOT dispatch the queued move_to');
+  assert.equal(qStopRes.control.intent, 'release', 'fresh guard_stop_seq must send release control intent');
+  assert.equal(qStopRes.native_rl_mode.ambush_armed, false);
+  assert.equal(qStopRes.native_rl_mode.ack_guard_stop_seq, 1);
+
+  // Bridge activation A completes during an outage, THEN user presses HUD Stop on the idle guard:
+  // Bridge MUST recover A's completed receipt as succeeded AND clear ambush_armed via guard_stop_seq!
+  const outageStopDecisions = [];
+  const bridgeOutageGuardStop = new GameBridge({ clock: () => now });
+  const origOutageComplete = bridgeOutageGuardStop.decisions.completeInline.bind(bridgeOutageGuardStop.decisions);
+  bridgeOutageGuardStop.decisions.completeInline = (refType, refId, payload) => {
+    outageStopDecisions.push({ refType, refId, payload });
+    return origOutageComplete(refType, refId, payload);
+  };
+  bridgeOutageGuardStop.exchange({ session: 's-outg', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const armedOutage = bridgeOutageGuardStop.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true });
+  now += 200;
+  const outageRes = bridgeOutageGuardStop.exchange({
+    session: 's-outg',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        guard_stop_seq: 1,
+        guard_stop_reason: 'stopped_by_hud',
+        completed_bridge_receipt: { seq: 1, activation_id: armedOutage.activation_id, handoff_reason: 'targets_defeated', steps: 19 },
+        last_receipt: { seq: 1, activation_id: armedOutage.activation_id, handoff_reason: 'targets_defeated', steps: 19 },
+      },
+    }),
+  });
+  const outageRec = outageStopDecisions.find(d => d.refType === 'native_rl' && d.refId === armedOutage.activation_id);
+  assert.ok(outageRec && outageRec.payload.status === 'succeeded', 'activation A completed_bridge_receipt must survive subsequent idle guard HUD Stop');
+  assert.equal(outageRec.payload.receipt?.steps, 19);
+  assert.equal(bridgeOutageGuardStop.nativeRlMode.ambush_armed, false, 'idle guard HUD Stop must clear bridge ambush_armed');
+  assert.equal(outageRes.native_rl_mode.ambush_armed, false);
+
+  // Terminal equip result delivered in the SAME heartbeat as simultaneous HUD Stop + local.revoked_owner_id:
+  // Bridge MUST preserve the delivered 'succeeded' equip result while still cancelling the owning task!
+  const bridgeTermRev = new GameBridge({ clock: () => now });
+  bridgeTermRev.exchange({ session: 's-termrev', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const taskTermRev = bridgeTermRev.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  const eqTermStep = bridgeTermRev.exchange({ session: 's-termrev', seq: 2, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  assert.equal(eqTermStep.command?.verb, 'equip');
+  const eqTermId = eqTermStep.command.id;
+  const armedTermRev = bridgeTermRev.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: true, _allowActiveTask: true });
+  now += 200;
+  bridgeTermRev.exchange({
+    session: 's-termrev',
+    seq: 3,
+    lifecycle: 'in_game',
+    results: [{ id: eqTermId, status: 'succeeded', result: { equipped: true } }],
+    observation: baseObs({
+      local_control: { revoked_owner_id: taskTermRev.id, revoked_status: 'cancelled', revoked_reason: 'User stopped combat from the HUD' },
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        last_receipt: { seq: 1, activation_id: armedTermRev.activation_id, handoff_reason: 'stopped_by_hud', steps: 4 },
+        completed_bridge_receipt: { seq: 1, activation_id: armedTermRev.activation_id, handoff_reason: 'stopped_by_hud', steps: 4 },
+      },
+    }),
+  });
+  assert.equal(bridgeTermRev.actions.get(eqTermId).status, 'succeeded', 'delivered terminal equip result must stay succeeded even with simultaneous local.revoked_owner_id');
+  assert.deepEqual(bridgeTermRev.actions.get(eqTermId).result, { equipped: true });
+  assert.equal(bridgeTermRev.tasks.status(taskTermRev.id).status, 'cancelled', 'owning task must still be cancelled on HUD Stop');
+  assert.equal(bridgeTermRev.guardOwner, null, 'revoked heartbeat must not restore guardOwner');
+
+  // Pending bridge activation (not yet started in Lua, so no receipt) stopped by HUD Stop via
+  // guard_stop_seq MUST record inline decision status='cancelled' with canonical error for BOTH
+  // ambush_armed:false and ambush_armed:true!
+  for (const armed of [false, true]) {
+    const pendingStopDecisions = [];
+    const bridgePendingHud = new GameBridge({ clock: () => now });
+    const origPendingComplete = bridgePendingHud.decisions.completeInline.bind(bridgePendingHud.decisions);
+    bridgePendingHud.decisions.completeInline = (refType, refId, payload) => {
+      pendingStopDecisions.push({ refType, refId, payload });
+      return origPendingComplete(refType, refId, payload);
+    };
+    bridgePendingHud.exchange({ session: `s-pend-${armed}`, seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+    const pendingAct = bridgePendingHud.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: armed });
+    now += 200;
+    const pRes = bridgePendingHud.exchange({
+      session: `s-pend-${armed}`,
+      seq: 2,
+      lifecycle: 'in_game',
+      results: [],
+      observation: baseObs({
+        native_rl: {
+          active: false,
+          ambush_armed: false,
+          guard_stop_seq: 1,
+          guard_stop_reason: 'stopped_by_hud',
+        },
+      }),
+    });
+    const rec = pendingStopDecisions.find(d => d.refType === 'native_rl' && d.refId === pendingAct.activation_id);
+    assert.ok(rec, `inline decision must be recorded for pending activation (ambush_armed=${armed})`);
+    assert.equal(rec.payload.status, 'cancelled', `pending HUD-stopped activation must be cancelled (ambush_armed=${armed})`);
+    assert.equal(rec.payload.error, 'stopped_by_hud', `pending HUD-stopped activation must record canonical reason (ambush_armed=${armed})`);
+    assert.equal(bridgePendingHud.nativeRlMode.active, false);
+    assert.equal(bridgePendingHud.nativeRlMode.ambush_armed, false);
+    assert.equal(pRes.native_rl_mode.ack_guard_stop_seq, 1);
+  }
+
+  // Manual takeover revocation carrying a human-readable revoked_reason and revoked_status='cancelled'
+  // MUST also complete the inline native_rl decision as 'cancelled' (not 'failed')!
+  const manualRevDecisions = [];
+  const bridgeManualRev = new GameBridge({ clock: () => now });
+  const origManualComplete = bridgeManualRev.decisions.completeInline.bind(bridgeManualRev.decisions);
+  bridgeManualRev.decisions.completeInline = (refType, refId, payload) => {
+    manualRevDecisions.push({ refType, refId, payload });
+    return origManualComplete(refType, refId, payload);
+  };
+  bridgeManualRev.exchange({ session: 's-manrev', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  const manAct = bridgeManualRev.setNativeRlMode({ active: true, backend: 'lua', task_mode: 0, ambush_armed: false });
+  now += 200;
+  bridgeManualRev.exchange({
+    session: 's-manrev',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        revoked_activation_id: manAct.activation_id,
+        revoked_status: 'cancelled',
+        revoked_reason: 'Manual gameplay input took control',
+      },
+    }),
+  });
+  const manRec = manualRevDecisions.find(d => d.refType === 'native_rl' && d.refId === manAct.activation_id);
+  assert.ok(manRec && manRec.payload.status === 'cancelled', 'manual takeover revocation with revoked_status=cancelled must record cancelled');
+
+  // Idle passive guard revoked by manual gameplay input (guard_stop_seq incremented with guard_stop_reason='revoked',
+  // no activation_id) MUST clear bridge ambush_armed, echo ack_guard_stop_seq, cancel any queued task with manual
+  // takeover reason (not 'HUD'), and NOT queue a stop command that would interrupt human movement!
+  const bridgeIdleManual = new GameBridge({ clock: () => now });
+  bridgeIdleManual.exchange({ session: 's-idleman', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+  bridgeIdleManual.armNativeRlBackend('lua', { ambushArmed: true });
+  const idleManualTask = bridgeIdleManual.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  now += 200;
+  const idleManRes = bridgeIdleManual.exchange({
+    session: 's-idleman',
+    seq: 2,
+    lifecycle: 'in_game',
+    results: [],
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        ambush_armed: false,
+        guard_stop_seq: 1,
+        guard_stop_reason: 'revoked',
+      },
+    }),
+  });
+  assert.equal(bridgeIdleManual.nativeRlMode.ambush_armed, false, 'manual idle guard revocation must disarm bridge ambush_armed');
+  assert.equal(idleManRes.native_rl_mode.ack_guard_stop_seq, 1, 'bridge must acknowledge manual guard_stop_seq');
+  assert.equal(idleManRes.command, null, 'manual takeover must not queue a stop command interrupting human input');
+  assert.equal(bridgeIdleManual.tasks.status(idleManualTask.id).status, 'cancelled');
+  assert.match(bridgeIdleManual.tasks.status(idleManualTask.id).reason, /Manual gameplay input/i);
+});
+
+test('executeLiveTrialCase terminates as cancelled when HUD Stop or manual takeover cancels a pending activation before Lua starts it', async () => {
+  const scenario = {
+    name: 'spider_solo',
+    shard: 'overworld',
+    task_mode: 0,
+    required_mobs: [{ prefabs: ['spider'], min_count: 1 }],
+  };
+  for (const [guardStopReason, expectedOutcome] of [
+    ['stopped_by_hud', 'stopped_by_hud'],
+    ['revoked', 'revoked_manual_takeover'],
+  ]) {
+    let obsCalls = 0;
+    const callTool = async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active) return { active: true, activation_id: `act-cancel-${guardStopReason}`, ack_guard_stop_seq: 0 };
+        return { active: false };
+      }
+      if (name === 'dst_observe') {
+        obsCalls += 1;
+        if (obsCalls === 1) {
+          return {
+            connected: true,
+            session: 's-cancel',
+            lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'overworld' },
+              player: { movement_prediction: false },
+              mobs: [{ target_id: '101', prefab: 'spider', dead: false }],
+              native_rl: { active: false, ambush_armed: false, guard_stop_seq: 0 },
+            },
+          };
+        }
+        // Pending activation was cancelled before Lua ever started it (no matching receipt),
+        // AND the target mob simultaneously shows dead:true (must NOT be credited as victory!).
+        return {
+          connected: true,
+          session: 's-cancel',
+          lifecycle: 'in_game',
+          observation: {
+            world: { shard: 'overworld' },
+            player: { movement_prediction: false },
+            mobs: [{ target_id: '101', prefab: 'spider', dead: true }],
+            native_rl: {
+              active: false,
+              ambush_armed: false,
+              guard_stop_seq: 1,
+              guard_stop_reason: guardStopReason,
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    };
+    const res = await executeLiveTrialCase({
+      callTool,
+      scenario,
+      backend: 'lua',
+      timeoutSec: 5,
+      outDir: '/tmp',
+      stamp: 'test_cancel',
+      pollIntervalMs: 1,
+    });
+    assert.equal(res.outcome, expectedOutcome, `pending cancelled activation (${guardStopReason}) must never be scored as victory`);
+    assert.equal(res.receipt_matched, false);
+    assert.equal(res.steps, null);
+  }
+
+  // Pre-existing guard_stop_seq already acknowledged at arming (ack_guard_stop_seq === 1)
+  // must NOT falsely cancel a legitimate victory!
+  let okCalls = 0;
+  const resValid = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active) return { active: true, activation_id: 'act-valid-after-prior-stop', ack_guard_stop_seq: 1 };
+        return { active: false };
+      }
+      if (name === 'dst_observe') {
+        okCalls += 1;
+        if (okCalls === 1) {
+          return {
+            connected: true,
+            session: 's-ok',
+            lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'overworld' },
+              player: { movement_prediction: false },
+              mobs: [{ target_id: '202', prefab: 'spider', dead: false }],
+              native_rl: { active: false, ambush_armed: false, guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' },
+            },
+          };
+        }
+        return {
+          connected: true,
+          session: 's-ok',
+          lifecycle: 'in_game',
+          observation: {
+            world: { shard: 'overworld' },
+            player: { movement_prediction: false },
+            mobs: [{ target_id: '202', prefab: 'spider', dead: true }],
+            native_rl: {
+              active: false,
+              ambush_armed: false,
+              guard_stop_seq: 1,
+              guard_stop_reason: 'stopped_by_hud',
+              completed_bridge_receipt: {
+                activation_id: 'act-valid-after-prior-stop',
+                handoff_reason: 'targets_defeated',
+                targets_confirmed_dead: ['202'],
+                steps: 12,
+              },
+            },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_ok_after_prior',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resValid.outcome, 'victory');
+  assert.equal(resValid.receipt_matched, true);
+  assert.equal(resValid.steps, 12);
+  assert.equal(resValid.cancelled_by_operator, false);
+
+  // Intervening HUD Stop arriving AFTER obs0 (guard_stop_seq=0) and BEFORE dst_native_rl_mode
+  // returns (ack_guard_stop_seq=1) MUST cancel immediately rather than adopting 1 as baseline!
+  let prepCalls = 0;
+  let disarmedPrepId = null;
+  const resPrepStop = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active) return { active: true, activation_id: 'act-prep-stop', ack_guard_stop_seq: 1 };
+        disarmedPrepId = args.expected_activation_id;
+        return { active: false };
+      }
+      if (name === 'dst_observe') {
+        prepCalls += 1;
+        if (prepCalls === 1) {
+          return {
+            connected: true,
+            session: 's-prep',
+            lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'overworld' },
+              player: { movement_prediction: false },
+              mobs: [{ target_id: '303', prefab: 'spider', dead: false }],
+              native_rl: { active: false, ambush_armed: false, guard_stop_seq: 0 },
+            },
+          };
+        }
+        return {
+          connected: true,
+          session: 's-prep',
+          lifecycle: 'in_game',
+          observation: {
+            world: { shard: 'overworld' },
+            player: { movement_prediction: false },
+            mobs: [{ target_id: '303', prefab: 'spider', dead: true }],
+            native_rl: { active: false, ambush_armed: false, guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' },
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_prep_stop',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resPrepStop.outcome, 'stopped_by_hud', 'guard stop during trial preparation must cancel immediately');
+  assert.equal(resPrepStop.cancelled_by_operator, true);
+  assert.equal(disarmedPrepId, 'act-prep-stop');
+
+  // Suite-wide stop: when trial 1 in runLiveTrialSuite is cancelled by HUD Stop, trial 2
+  // (e.g. forage_survive_day1, which has no mob prerequisites) MUST NOT be armed, and the
+  // partial scoreboard must record aborted_by_operator=true!
+  const { runLiveTrialSuite } = await import('../scripts/native-rl-trial.mjs');
+  const suiteOut = await mkdtemp(join(tmpdir(), 'dst-suite-cancel-'));
+  try {
+    let armCount = 0;
+    let obsSeq = 0;
+    const { scoreboard, scoreboardPath } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) {
+            armCount += 1;
+            return { active: true, activation_id: `act-suite-${armCount}`, ack_guard_stop_seq: 0 };
+          }
+          return { active: false };
+        }
+        if (name === 'dst_observe') {
+          obsSeq += 1;
+          if (obsSeq === 1) {
+            return {
+              connected: true,
+              session: 's-suite',
+              lifecycle: 'in_game',
+              observation: {
+                world: { shard: 'overworld' },
+                player: { movement_prediction: false },
+                mobs: [{ target_id: '404', prefab: 'spider', dead: false }],
+                native_rl: { active: false, ambush_armed: false, guard_stop_seq: 0 },
+              },
+            };
+          }
+          return {
+            connected: true,
+            session: 's-suite',
+            lifecycle: 'in_game',
+            observation: {
+              world: { shard: 'overworld' },
+              player: { movement_prediction: false },
+              mobs: [{ target_id: '404', prefab: 'spider', dead: false }],
+              native_rl: { active: false, ambush_armed: false, guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' },
+            },
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armCount, 1, 'suite must stop after operator cancellation and must never arm subsequent scenarios');
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'stopped_by_hud');
+    assert.equal(scoreboard.planned_scenarios, 2);
+    assert.equal(scoreboard.completed_scenarios, 1);
+    assert.equal(scoreboard.trials.length, 1);
+    assert.equal(scoreboard.trials[0].scenario, 'spider');
+    assert.equal(scoreboard.trials[0].outcome, 'stopped_by_hud');
+    const saved = JSON.parse(await readFile(scoreboardPath, 'utf8'));
+    assert.equal(saved.aborted_by_operator, true);
+    assert.equal(saved.trials.length, 1);
+  } finally {
+    await rm(suiteOut, { recursive: true, force: true });
+  }
+
+  // Atomic expected_guard_stop_seq rejection in GameBridge.setNativeRlMode:
+  // if HUD Stop reaches the bridge after obs0 (guard_stop_seq=0) and before dst_native_rl_mode,
+  // GameBridge MUST reject arming BEFORE staging active:true, and executeLiveTrialCase must
+  // return cancelled_by_operator=true with activation_id=null!
+  const bAtomic = new GameBridge();
+  const baseLiveObs = (nrlExtra = {}) => ({
+    world: { shard: 'overworld', phase: 'day' },
+    player: { health: { current: 150, max: 150 }, movement_prediction: false },
+    mobs: [{ target_id: '505', prefab: 'spider', dead: false }],
+    native_rl: { active: false, ambush_armed: false, guard_stop_seq: 0, ...nrlExtra },
+  });
+  bAtomic.exchange({ session: 's-atomic-gs', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let obsStep = 0;
+  let injectedAtomicStop = false;
+  const resAtomicStop = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active && !injectedAtomicStop) {
+          injectedAtomicStop = true;
+          // Simulate operator pressing HUD Stop right after obs0 before setNativeRlMode!
+          bAtomic.exchange({
+            session: 's-atomic-gs',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: baseLiveObs({ guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' }),
+            results: [],
+          });
+        }
+        return bAtomic.setNativeRlMode(args);
+      }
+      if (name === 'dst_observe') {
+        obsStep += 1;
+        return bAtomic.snapshot();
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_atomic_gs',
+    pollIntervalMs: 1,
+  });
+  assert.equal(bAtomic.nativeRlMode.active, false, 'GameBridge must reject stale expected_guard_stop_seq atomically without staging active=true');
+  assert.equal(resAtomicStop.activation_id, null);
+  assert.equal(resAtomicStop.outcome, 'stopped_by_hud');
+  assert.equal(resAtomicStop.cancelled_by_operator, true);
+
+  // Completed receipt (e.g. timeout) delivered alongside a fresh HUD Stop MUST preserve the
+  // completed trial outcome ('timeout') while still setting cancelled_by_operator=true so the
+  // suite aborts and NEVER arms the next scenario!
+  const suiteCoincideOut = await mkdtemp(join(tmpdir(), 'dst-suite-coincide-'));
+  try {
+    let armCoincide = 0;
+    let obsCoincide = 0;
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteCoincideOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) {
+            armCoincide += 1;
+            return { active: true, activation_id: `act-coincide-${armCoincide}`, ack_guard_stop_seq: 0 };
+          }
+          return { active: false };
+        }
+        if (name === 'dst_observe') {
+          obsCoincide += 1;
+          if (obsCoincide === 1) {
+            return {
+              connected: true,
+              session: 's-coincide',
+              lifecycle: 'in_game',
+              observation: baseLiveObs(),
+            };
+          }
+          return {
+            connected: true,
+            session: 's-coincide',
+            lifecycle: 'in_game',
+            observation: baseLiveObs({
+              guard_stop_seq: 1,
+              guard_stop_reason: 'stopped_by_hud',
+              completed_bridge_receipt: {
+                activation_id: 'act-coincide-1',
+                handoff_reason: 'timeout',
+                steps: 45,
+              },
+            }),
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armCoincide, 1, 'suite must stop when fresh HUD Stop accompanies a completed receipt');
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'stopped_by_hud');
+    assert.equal(scoreboard.trials.length, 1);
+    assert.equal(scoreboard.trials[0].outcome, 'timeout', 'completed trial outcome must be preserved');
+    assert.equal(scoreboard.trials[0].cancelled_by_operator, true);
+    assert.equal(scoreboard.trials[0].operator_stop_reason, 'stopped_by_hud');
+  } finally {
+    await rm(suiteCoincideOut, { recursive: true, force: true });
+  }
+
+  // External disarm observed during the active polling loop (before runner cleanup) — including
+  // disarmed_by_bridge (from external dst_stop), stopped_by_agent, and toggled_off — MUST abort
+  // the suite instead of starting the next scenario!
+  for (const extReason of ['disarmed_by_bridge', 'stopped_by_agent', 'toggled_off']) {
+    const suiteExtOut = await mkdtemp(join(tmpdir(), `dst-suite-ext-${extReason}-`));
+    try {
+      let armExt = 0;
+      let obsExt = 0;
+      const { scoreboard } = await runLiveTrialSuite({
+        suite: 'overworld',
+        scenarios: ['spider', 'forage_survive_day1'],
+        backend: 'lua',
+        hz: 10,
+        outDir: suiteExtOut,
+        pollIntervalMs: 1,
+        callTool: async (name, args = {}) => {
+          if (name === 'dst_demo_record') return { ok: true };
+          if (name === 'dst_native_rl_mode') {
+            if (args.active) {
+              armExt += 1;
+              return { active: true, activation_id: `act-ext-${armExt}`, ack_guard_stop_seq: 0 };
+            }
+            return { active: false };
+          }
+          if (name === 'dst_observe') {
+            obsExt += 1;
+            if (obsExt === 1) {
+              return {
+                connected: true,
+                session: 's-ext',
+                lifecycle: 'in_game',
+                observation: baseLiveObs(),
+              };
+            }
+            return {
+              connected: true,
+              session: 's-ext',
+              lifecycle: 'in_game',
+              observation: baseLiveObs({
+                completed_bridge_receipt: {
+                  activation_id: 'act-ext-1',
+                  handoff_reason: extReason,
+                  steps: 7,
+                },
+              }),
+            };
+          }
+          throw new Error(`Unexpected tool ${name}`);
+        },
+      });
+      assert.equal(armExt, 1, `suite must abort after external disarm (${extReason})`);
+      assert.equal(scoreboard.aborted_by_operator, true);
+      assert.equal(scoreboard.aborted_reason, extReason);
+      assert.equal(scoreboard.trials.length, 1);
+      assert.equal(scoreboard.trials[0].cancelled_by_operator, true);
+    } finally {
+      await rm(suiteExtOut, { recursive: true, force: true });
+    }
+  }
+
+  // Between-scenario HUD Stop: if Trial 1 finishes cleanly at guard_stop_seq=0 and the operator
+  // presses HUD Stop (guard_stop_seq=1) BEFORE Trial 2 starts, the suite MUST carry the baseline
+  // sequence across scenarios, refuse to arm Trial 2, and record aborted_by_operator=true!
+  const suiteBetweenOut = await mkdtemp(join(tmpdir(), 'dst-suite-between-'));
+  try {
+    let armBetween = 0;
+    let trial1Done = false;
+    let obsBetweenCalls = 0;
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteBetweenOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') {
+          if (args.active === false) trial1Done = true;
+          return { ok: true };
+        }
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) {
+            armBetween += 1;
+            return { active: true, activation_id: `act-between-${armBetween}`, ack_guard_stop_seq: 0 };
+          }
+          return { active: false };
+        }
+        if (name === 'dst_observe') {
+          obsBetweenCalls += 1;
+          if (obsBetweenCalls === 1) {
+            return { connected: true, session: 's-between', lifecycle: 'in_game', observation: baseLiveObs() };
+          }
+          if (!trial1Done) {
+            return {
+              connected: true,
+              session: 's-between',
+              lifecycle: 'in_game',
+              observation: baseLiveObs({
+                completed_bridge_receipt: {
+                  activation_id: 'act-between-1',
+                  handoff_reason: 'targets_defeated',
+                  targets_confirmed_dead: ['505'],
+                  steps: 9,
+                },
+              }),
+            };
+          }
+          // Operator pressed HUD Stop between Trial 1 completion and Trial 2!
+          return {
+            connected: true,
+            session: 's-between',
+            lifecycle: 'in_game',
+            observation: baseLiveObs({ guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' }),
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armBetween, 1, 'suite must not arm Trial 2 after HUD Stop between scenarios');
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'stopped_by_hud');
+    assert.equal(scoreboard.planned_scenarios, 2);
+    assert.equal(scoreboard.completed_scenarios, 1);
+    assert.equal(scoreboard.trials.length, 1);
+    assert.equal(scoreboard.trials[0].outcome, 'victory');
+  } finally {
+    await rm(suiteBetweenOut, { recursive: true, force: true });
+  }
+
+  // External dst_stop arriving AFTER GameBridge arms an activation and BEFORE Lua receives it
+  // (no Lua receipt, no guard_stop_seq increment) MUST immediately cancel via bridge disarm state!
+  const bPreLuaStop = new GameBridge();
+  bPreLuaStop.exchange({ session: 's-prelua-stop', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const resPreLuaStop = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        const res = bPreLuaStop.setNativeRlMode(args);
+        if (args.active) {
+          const stopJob = bPreLuaStop.command('stop', {});
+          bPreLuaStop.exchange({ session: 's-prelua-stop', seq: 2, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+          bPreLuaStop.exchange({
+            session: 's-prelua-stop',
+            seq: 3,
+            lifecycle: 'in_game',
+            observation: baseLiveObs(),
+            results: [{ id: stopJob.id, status: 'succeeded', result: { stopped: true } }],
+          });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') return bPreLuaStop.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_prelua_stop',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resPreLuaStop.outcome, 'stopped_by_agent', 'external dst_stop before Lua receives activation must terminate immediately as stopped_by_agent');
+  assert.equal(resPreLuaStop.cancelled_by_operator, true);
+  assert.equal(resPreLuaStop.operator_stop_reason, 'stopped_by_agent');
+
+  // Initialization failure (`revoked_status='failed'`, `handoff_reason='init_failed'`) MUST NOT
+  // be misattributed to manual operator takeover!
+  let initFailObs = 0;
+  const resInitFail = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active) return { active: true, activation_id: 'act-init-fail', ack_guard_stop_seq: 0 };
+        return { active: false };
+      }
+      if (name === 'dst_observe') {
+        initFailObs += 1;
+        if (initFailObs === 1) {
+          return { connected: true, session: 's-initfail', lifecycle: 'in_game', observation: baseLiveObs() };
+        }
+        return {
+          connected: true,
+          session: 's-initfail',
+          lifecycle: 'in_game',
+          observation: baseLiveObs({
+            revoked_activation_id: 'act-init-fail',
+            revoked_status: 'failed',
+            revoked_reason: 'init_failed: lua weights unavailable',
+            completed_bridge_receipt: {
+              activation_id: 'act-init-fail',
+              handoff_reason: 'init_failed',
+              steps: 0,
+            },
+          }),
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_init_fail',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resInitFail.outcome, 'init_failed');
+  assert.equal(resInitFail.cancelled_by_operator, false, 'init_failed revocation with revoked_status=failed must not be misattributed to operator takeover');
+  assert.equal(resInitFail.operator_stop_reason, null);
+
+  // 1. Operator takes ownership mid-trial (e.g. HUD Engage starts a new activation -> original
+  //    completes with handoff_reason='rearmed' and scoped disarm gets ownership mismatch):
+  //    the trial MUST mark cancelled_by_operator=true and the suite MUST NOT arm Trial 2!
+  const suiteRearmedOut = await mkdtemp(join(tmpdir(), 'dst-suite-rearmed-'));
+  try {
+    let armRearmed = 0;
+    let obsRearmed = 0;
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteRearmedOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) {
+            armRearmed += 1;
+            return { active: true, activation_id: `act-rearm-${armRearmed}`, ack_guard_stop_seq: 0 };
+          }
+          throw new Error('A different native_rl activation owns the client; refusing unscoped disarm.');
+        }
+        if (name === 'dst_observe') {
+          obsRearmed += 1;
+          if (obsRearmed === 1) {
+            return { connected: true, session: 's-rearm', lifecycle: 'in_game', observation: baseLiveObs() };
+          }
+          return {
+            connected: true,
+            session: 's-rearm',
+            lifecycle: 'in_game',
+            observation: baseLiveObs({
+              active: true,
+              activation_id: 'cm-hud-fight-99',
+              completed_bridge_receipt: {
+                activation_id: 'act-rearm-1',
+                handoff_reason: 'rearmed',
+                steps: 4,
+              },
+            }),
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armRearmed, 1, 'suite must abort when a newer HUD encounter takes ownership');
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'rearmed');
+    assert.equal(scoreboard.trials.length, 1);
+    assert.equal(scoreboard.trials[0].outcome, 'rearmed');
+    assert.equal(scoreboard.trials[0].cancelled_by_operator, true);
+    assert.match(scoreboard.trials[0].disarm_error, /different native_rl activation/i);
+  } finally {
+    await rm(suiteRearmedOut, { recursive: true, force: true });
+  }
+
+  // 2. External dst_native_rl_mode({ active: false }) before Lua receives the activation MUST
+  //    record lastNativeRlDisarm='manual_disarm' on GameBridge so the trial exits immediately
+  //    as disarmed_by_bridge rather than later scoring a dead target as victory!
+  const bExtDisarm = new GameBridge();
+  bExtDisarm.exchange({ session: 's-ext-disarm', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const resExtDisarm = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        const res = bExtDisarm.setNativeRlMode(args);
+        if (args.active) {
+          // External explicit disarm before Lua ever receives the activation!
+          bExtDisarm.setNativeRlMode({ active: false });
+          // Subsequent observation even reports mob dead — MUST NOT score as victory!
+          bExtDisarm.exchange({
+            session: 's-ext-disarm',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs(),
+              mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+            },
+            results: [],
+          });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') return bExtDisarm.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_ext_disarm',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resExtDisarm.outcome, 'disarmed_by_bridge', 'external setNativeRlMode(active=false) must terminate trial as disarmed_by_bridge, never victory');
+  assert.equal(resExtDisarm.cancelled_by_operator, true);
+  assert.equal(resExtDisarm.operator_stop_reason, 'disarmed_by_bridge');
+
+  // 3. GameBridge.setNativeRlMode must enforce expected_guard_stop_seq when arming passive
+  //    guard alone ({ active: false, ambush_armed: true, expected_guard_stop_seq: 0 })!
+  const bGuardSeq = new GameBridge();
+  bGuardSeq.exchange({ session: 's-gseq', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  bGuardSeq.exchange({
+    session: 's-gseq',
+    seq: 2,
+    lifecycle: 'in_game',
+    observation: baseLiveObs({ guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' }),
+    results: [],
+  });
+  assert.throws(
+    () => bGuardSeq.setNativeRlMode({ active: false, ambush_armed: true, expected_guard_stop_seq: 0 }),
+    /Operator stop or manual takeover occurred before arming native_rl/i,
+    'stale expected_guard_stop_seq must reject passive-guard-only arming after HUD Stop',
+  );
+  assert.equal(bGuardSeq.nativeRlMode.ambush_armed, false, 'rejected guard-only arm must keep ambush_armed=false');
+  const freshGuardArm = bGuardSeq.setNativeRlMode({ active: false, ambush_armed: true, expected_guard_stop_seq: 1 });
+  assert.equal(freshGuardArm.ambush_armed, true, 'guard-only arm with current expected_guard_stop_seq must succeed');
+
+  // 4. Session reconnect between scenarios (old session seq=5 -> new session seq=1) MUST abort
+  //    the suite instead of masking a new session's HUD Stop behind the old session's baseline!
+  const suiteSessionOut = await mkdtemp(join(tmpdir(), 'dst-suite-session-'));
+  try {
+    let armSess = 0;
+    let obsSess = 0;
+    let t1Ended = false;
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteSessionOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') {
+          if (args.active === false) t1Ended = true;
+          return { ok: true };
+        }
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) {
+            armSess += 1;
+            return { active: true, activation_id: `act-sess-${armSess}`, ack_guard_stop_seq: 5 };
+          }
+          return { active: false };
+        }
+        if (name === 'dst_observe') {
+          obsSess += 1;
+          if (obsSess === 1) {
+            return { connected: true, session: 's-old-5', lifecycle: 'in_game', observation: baseLiveObs({ guard_stop_seq: 5 }) };
+          }
+          if (!t1Ended) {
+            return {
+              connected: true,
+              session: 's-old-5',
+              lifecycle: 'in_game',
+              observation: baseLiveObs({
+                guard_stop_seq: 5,
+                completed_bridge_receipt: {
+                  activation_id: 'act-sess-1',
+                  handoff_reason: 'targets_defeated',
+                  targets_confirmed_dead: ['505'],
+                  steps: 6,
+                },
+              }),
+            };
+          }
+          // Reconnected Lua session resets guard_stop_seq to 1 after a fresh HUD Stop!
+          return {
+            connected: true,
+            session: 's-new-reconnected',
+            lifecycle: 'in_game',
+            observation: baseLiveObs({ guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' }),
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armSess, 1, 'suite must abort on session reconnect between scenarios rather than masking new session guard_stop_seq=1');
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'session_changed');
+    assert.equal(scoreboard.completed_scenarios, 1);
+  } finally {
+    await rm(suiteSessionOut, { recursive: true, force: true });
+  }
+
+  // 5. Pre-arm cancellation on scenario 0 MUST report completed_scenarios === 0 (never 1)!
+  const suitePreArm0Out = await mkdtemp(join(tmpdir(), 'dst-suite-prearm0-'));
+  try {
+    const bPre0 = new GameBridge();
+    bPre0.exchange({ session: 's-pre0', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+    let injectedPre0Stop = false;
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suitePreArm0Out,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          if (args.active && !injectedPre0Stop) {
+            injectedPre0Stop = true;
+            bPre0.exchange({
+              session: 's-pre0',
+              seq: 2,
+              lifecycle: 'in_game',
+              observation: baseLiveObs({ guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' }),
+              results: [],
+            });
+          }
+          return bPre0.setNativeRlMode(args);
+        }
+        if (name === 'dst_observe') return bPre0.snapshot();
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'stopped_by_hud');
+    assert.equal(scoreboard.completed_scenarios, 0, 'pre-arm cancellation on scenario 0 must report completed_scenarios === 0');
+    assert.equal(scoreboard.lag_compensation_off, null, 'zero-scenario pre-arm abort must report lag_compensation_off === null rather than certifying true');
+    assert.equal(scoreboard.trials.length, 1);
+    assert.equal(scoreboard.trials[0].aborted_before_arm, true);
+  } finally {
+    await rm(suitePreArm0Out, { recursive: true, force: true });
+  }
+
+  // 6. Completed dst_stop between obs0 and setNativeRlMode MUST NOT be superseded by trial arming!
+  const bCompletedStop = new GameBridge();
+  bCompletedStop.exchange({ session: 's-cstop', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let injectedCompletedStop = false;
+  const resCompletedStop = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active && !injectedCompletedStop) {
+          injectedCompletedStop = true;
+          const stopJob = bCompletedStop.command('stop', {});
+          bCompletedStop.exchange({
+            session: 's-cstop',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: baseLiveObs(),
+            results: [{ id: stopJob.id, status: 'succeeded', result: { stopped: true } }],
+          });
+        }
+        return bCompletedStop.setNativeRlMode(args);
+      }
+      if (name === 'dst_observe') return bCompletedStop.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_completed_stop',
+    pollIntervalMs: 1,
+  });
+  assert.equal(bCompletedStop.nativeRlMode.active, false, 'completed dst_stop before arming must block setNativeRlMode atomically');
+  assert.equal(resCompletedStop.activation_id, null);
+  assert.equal(resCompletedStop.aborted_before_arm, true);
+  assert.equal(resCompletedStop.outcome, 'stopped_by_agent');
+  assert.equal(resCompletedStop.cancelled_by_operator, true);
+
+  // 7. Conflicting HUD encounter observed before arming OR racing after staging MUST NEVER leave
+  //    an aborted trial activation staged on the bridge to replace the operator's HUD encounter!
+  const bHudPre = new GameBridge();
+  bHudPre.exchange({
+    session: 's-hud-pre',
+    seq: 1,
+    lifecycle: 'in_game',
+    observation: baseLiveObs({ active: true, origin: 'hud', activation_id: 'cm-hud-existing' }),
+    results: [],
+  });
+  const resHudPre = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') return bHudPre.setNativeRlMode(args);
+      if (name === 'dst_observe') return bHudPre.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_hud_pre',
+    pollIntervalMs: 1,
+  });
+  assert.equal(bHudPre.nativeRlMode.active, false, 'active HUD encounter must reject trial arming before staging active=true');
+  assert.equal(resHudPre.activation_id, null);
+  assert.equal(resHudPre.aborted_before_arm, true);
+  assert.equal(resHudPre.outcome, 'ownership_changed');
+  assert.equal(resHudPre.cancelled_by_operator, true);
+
+  const bHudRace = new GameBridge();
+  bHudRace.exchange({ session: 's-hud-race', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let raceExchangeReply = null;
+  const resHudRace = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        const res = bHudRace.setNativeRlMode(args);
+        if (args.active) {
+          // Operator starts a HUD encounter before Lua receives the newly staged trial activation!
+          raceExchangeReply = bHudRace.exchange({
+            session: 's-hud-race',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: baseLiveObs({ active: true, origin: 'hud', activation_id: 'cm-hud-race' }),
+            results: [],
+          });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') return bHudRace.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_hud_race',
+    pollIntervalMs: 1,
+  });
+  assert.equal(raceExchangeReply.native_rl_mode.active, false, 'exchange seeing foreign HUD encounter must withdraw staged trial immediately');
+  assert.equal(bHudRace.nativeRlMode.active, false, 'aborted trial must never remain staged on the bridge');
+  const nextHudReply = bHudRace.exchange({
+    session: 's-hud-race',
+    seq: 3,
+    lifecycle: 'in_game',
+    observation: baseLiveObs({ active: true, origin: 'hud', activation_id: 'cm-hud-race' }),
+    results: [],
+  });
+  assert.equal(nextHudReply.native_rl_mode.active, false, 'subsequent exchange must NOT send active=true over operator HUD encounter');
+  assert.equal(resHudRace.cancelled_by_operator, true);
+
+  // 8. Transient Lag Compensation ON recorded in bridge last_disarmed_reason MUST abort as
+  //    aborted_lag_compensation_not_off even if movement_prediction returns to false before the
+  //    runner polls and the spider later dies!
+  const bTransientLag = new GameBridge();
+  bTransientLag.exchange({ session: 's-tlag', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const resTransientLag = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        const res = bTransientLag.setNativeRlMode(args);
+        if (args.active) {
+          // Beat 2: Lag Comp turns ON -> bridge disarms pending activation!
+          bTransientLag.exchange({
+            session: 's-tlag',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs(),
+              player: { health: { current: 150, max: 150 }, movement_prediction: true },
+            },
+            results: [],
+          });
+          // Beat 3: Lag Comp turns back OFF and spider dies before runner polls!
+          bTransientLag.exchange({
+            session: 's-tlag',
+            seq: 3,
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs(),
+              mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+            },
+            results: [],
+          });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') return bTransientLag.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_transient_lag',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resTransientLag.outcome, 'aborted_lag_compensation_not_off', 'recorded lag_compensation_not_confirmed_off disarm must never score as victory');
+  assert.equal(resTransientLag.cancelled_by_operator, false);
+
+  // 9. Normal victory detected while activation is still running -> runner finally disarms ->
+  //    post-cleanup poll receives disarmed_by_bridge receipt: MUST remain cancelled_by_operator=false
+  //    so runLiveTrialSuite proceeds to Scenario 2!
+  const suiteCleanupOkOut = await mkdtemp(join(tmpdir(), 'dst-suite-cleanup-ok-'));
+  try {
+    let armOk = 0;
+    let obsOk = 0;
+    let disarmedAct1 = false;
+    let disarmedAct2 = false;
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider', 'forage_survive_day1'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteCleanupOkOut,
+      pollIntervalMs: 1,
+      timeout: 0.05,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) {
+            armOk += 1;
+            return { active: true, activation_id: `act-ok-${armOk}`, ack_guard_stop_seq: 0, bridge_stop_seq: 0 };
+          }
+          if (args.expected_activation_id === 'act-ok-1') disarmedAct1 = true;
+          if (args.expected_activation_id === 'act-ok-2') disarmedAct2 = true;
+          return { active: false };
+        }
+        if (name === 'dst_observe') {
+          obsOk += 1;
+          if (armOk === 0) {
+            return { connected: true, session: 's-ok-cleanup', lifecycle: 'in_game', observation: baseLiveObs() };
+          }
+          if (armOk === 1 && !disarmedAct1) {
+            // Victory observed while activation is still running (no receipt yet)!
+            return {
+              connected: true,
+              session: 's-ok-cleanup',
+              lifecycle: 'in_game',
+              observation: {
+                ...baseLiveObs({ active: true, activation_id: 'act-ok-1' }),
+                mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+              },
+            };
+          }
+          if (armOk === 1 && disarmedAct1) {
+            // Post-cleanup poll returns the runner's own disarmed_by_bridge receipt!
+            return {
+              connected: true,
+              session: 's-ok-cleanup',
+              lifecycle: 'in_game',
+              observation: {
+                ...baseLiveObs({
+                  active: false,
+                  completed_bridge_receipt: {
+                    activation_id: 'act-ok-1',
+                    handoff_reason: 'disarmed_by_bridge',
+                    targets_confirmed_dead: ['505'],
+                    steps: 11,
+                  },
+                }),
+                mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+              },
+            };
+          }
+          // Scenario 2 completes cleanly
+          return {
+            connected: true,
+            session: 's-ok-cleanup',
+            lifecycle: 'in_game',
+            observation: baseLiveObs({
+              completed_bridge_receipt: {
+                activation_id: 'act-ok-2',
+                handoff_reason: 'completed',
+                steps: 5,
+              },
+            }),
+          };
+        }
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armOk, 2, 'normal victory followed by runner cleanup disarmed_by_bridge receipt MUST continue to scenario 2');
+    assert.equal(scoreboard.aborted_by_operator, false);
+    assert.equal(scoreboard.completed_scenarios, 2);
+    assert.equal(scoreboard.trials[0].outcome, 'victory');
+    assert.equal(scoreboard.trials[0].cancelled_by_operator, false);
+    assert.equal(scoreboard.trials[0].receipt_matched, true);
+    assert.equal(scoreboard.trials[1].scenario, 'forage_survive_day1');
+  } finally {
+    await rm(suiteCleanupOkOut, { recursive: true, force: true });
+  }
+
+  // 10. Late disarmed_by_bridge receipt carrying targets_confirmed_dead AFTER bridge already
+  //     recorded lag_compensation_not_confirmed_off (and movement_prediction flipped back OFF)
+  //     MUST still score aborted_lag_compensation_not_off (never victory, never operator cancel)!
+  const bLateLagReceipt = new GameBridge();
+  bLateLagReceipt.exchange({ session: 's-latelag', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const resLateLagReceipt = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        const res = bLateLagReceipt.setNativeRlMode(args);
+        if (args.active) {
+          bLateLagReceipt.exchange({
+            session: 's-latelag',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs(),
+              player: { health: { current: 150, max: 150 }, movement_prediction: true },
+            },
+            results: [],
+          });
+          bLateLagReceipt.exchange({
+            session: 's-latelag',
+            seq: 3,
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs({
+                active: false,
+                completed_bridge_receipt: {
+                  seq: 1,
+                  activation_id: res.activation_id,
+                  handoff_reason: 'disarmed_by_bridge',
+                  targets_confirmed_dead: ['505'],
+                  steps: 8,
+                },
+              }),
+              mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+            },
+            results: [],
+          });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') return bLateLagReceipt.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_late_lag_receipt',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resLateLagReceipt.outcome, 'aborted_lag_compensation_not_off', 'late disarmed_by_bridge receipt with dead target must preserve lag-comp abort');
+  assert.equal(resLateLagReceipt.cancelled_by_operator, false);
+
+  // 11. Operator HUD Stop occurring DURING initial HTTP policy-server startup/health check MUST
+  //     be detected against the pre-startup baseline and prevent Scenario 0 from arming!
+  const httpMod = await import('node:http');
+  const suiteStartupStopOut = await mkdtemp(join(tmpdir(), 'dst-suite-startup-stop-'));
+  const ckptStub = join(suiteStartupStopOut, 'stub_ow.pt');
+  await writeFile(ckptStub, 'stub-weights-for-health-check', 'utf8');
+  const stubSha = await computeFileSha256(ckptStub);
+  const bStartupStop = new GameBridge();
+  bStartupStop.exchange({ session: 's-startup-stop', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let armAfterStartupStop = 0;
+  const mockPolicySrv = httpMod.createServer((req, res) => {
+    if (req.url === '/health') {
+      // Simulate operator pressing HUD Stop while policy health/startup is in flight!
+      bStartupStop.exchange({
+        session: 's-startup-stop',
+        seq: 2,
+        lifecycle: 'in_game',
+        observation: baseLiveObs({ guard_stop_seq: 1, guard_stop_reason: 'stopped_by_hud' }),
+        results: [],
+      });
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({
+        ok: true,
+        schema_version: 'dst_native_v1.2',
+        libdst_rl_loaded: true,
+        obs_dim: 2347,
+        mask_dim: 2250,
+        shard: 'overworld',
+        specialist: 'overworld',
+        checkpoint: ckptStub,
+        checkpoint_sha256: stubSha,
+      }));
+      return;
+    }
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  await new Promise(resolveListen => mockPolicySrv.listen(0, '127.0.0.1', resolveListen));
+  try {
+    const { port } = mockPolicySrv.address();
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider'],
+      backend: 'http',
+      checkpoint: ckptStub,
+      policyUrl: `http://127.0.0.1:${port}`,
+      hz: 10,
+      outDir: suiteStartupStopOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          if (args.active) armAfterStartupStop += 1;
+          return bStartupStop.setNativeRlMode(args);
+        }
+        if (name === 'dst_observe') return bStartupStop.snapshot();
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(armAfterStartupStop, 0, 'HUD Stop during initial policy startup must abort before arming Scenario 0');
+    assert.equal(bStartupStop.nativeRlMode.active, false);
+    assert.equal(scoreboard.aborted_by_operator, true);
+    assert.equal(scoreboard.aborted_reason, 'stopped_by_hud');
+    assert.equal(scoreboard.completed_scenarios, 0);
+  } finally {
+    await new Promise(resolveClose => mockPolicySrv.close(resolveClose));
+    await rm(suiteStartupStopOut, { recursive: true, force: true });
+  }
+
+  // 12. Live parameter update targeting a newly rearmed activation B BEFORE the next client
+  //     heartbeat acknowledges B (client still reports superseded activation A) MUST succeed!
+  const bSelfRearm = new GameBridge();
+  bSelfRearm.exchange({ session: 's-selfrearm', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const actA = bSelfRearm.setNativeRlMode({ active: true, backend: 'http', port: 8771, hz: 10 });
+  bSelfRearm.exchange({
+    session: 's-selfrearm',
+    seq: 2,
+    lifecycle: 'in_game',
+    observation: baseLiveObs({ active: true, origin: 'bridge', activation_id: actA.activation_id }),
+    results: [],
+  });
+  const actB = bSelfRearm.setNativeRlMode({ active: true, backend: 'http', port: 8771, hz: 15 });
+  assert.notEqual(actB.activation_id, actA.activation_id, 'changing hz must mint activation B');
+  // Before client heartbeat arrives (obs still shows A), live waypoint update targeting B MUST succeed:
+  const actBLive = bSelfRearm.setNativeRlMode({
+    active: true,
+    backend: 'http',
+    port: 8771,
+    hz: 15,
+    task_mode: 'evade_escape',
+    waypoint: [8, -4],
+    expected_activation_id: actB.activation_id,
+  });
+  assert.equal(actBLive.activation_id, actB.activation_id, 'live update while rearm B awaits heartbeat must preserve B');
+  assert.equal(actBLive.task_mode, 2);
+  assert.deepEqual(actBLive.waypoint, [8, -4]);
+
+  // 13. Trial startup MUST refuse to reuse or clobber an existing active bridge encounter even
+  //     when backend/hz/timeout match (require_idle: true)!
+  const bExistingBridge = new GameBridge();
+  bExistingBridge.exchange({ session: 's-exist-br', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const existingAct = bExistingBridge.setNativeRlMode({
+    active: true,
+    backend: 'lua',
+    hz: 10,
+    timeout_seconds: 5,
+    target_ids: ['999'],
+  });
+  bExistingBridge.exchange({
+    session: 's-exist-br',
+    seq: 2,
+    lifecycle: 'in_game',
+    observation: baseLiveObs({ active: true, origin: 'bridge', activation_id: existingAct.activation_id }),
+    results: [],
+  });
+  const resReuseRefused = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') return bExistingBridge.setNativeRlMode(args);
+      if (name === 'dst_observe') return bExistingBridge.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    hz: 10,
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_reuse_refused',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resReuseRefused.aborted_before_arm, true);
+  assert.equal(resReuseRefused.activation_id, null);
+  assert.equal(resReuseRefused.outcome, 'ownership_changed');
+  assert.equal(resReuseRefused.cancelled_by_operator, true);
+  assert.equal(bExistingBridge.nativeRlMode.active, true, 'existing bridge encounter must NOT be disarmed by refused trial');
+  assert.equal(bExistingBridge.nativeRlMode.activation_id, existingAct.activation_id);
+  assert.deepEqual(bExistingBridge.nativeRlMode.target_ids, ['999'], 'existing encounter target_ids must remain intact');
+
+  // 14. Zero-step death before activation runs (steps: 0 on cleanup receipt or never delivered)
+  //     MUST NOT award 'victory'!
+  let zeroStepObs = 0;
+  let zeroStepDisarmed = false;
+  const resZeroStep = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active) return { active: true, activation_id: 'act-zero-step', ack_guard_stop_seq: 0, bridge_stop_seq: 0 };
+        zeroStepDisarmed = true;
+        return { active: false };
+      }
+      if (name === 'dst_observe') {
+        zeroStepObs += 1;
+        if (zeroStepObs === 1) {
+          return { connected: true, session: 's-zstep', lifecycle: 'in_game', observation: baseLiveObs() };
+        }
+        if (!zeroStepDisarmed) {
+          return {
+            connected: true,
+            session: 's-zstep',
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs({ active: false }),
+              mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+            },
+          };
+        }
+        return {
+          connected: true,
+          session: 's-zstep',
+          lifecycle: 'in_game',
+          observation: {
+            ...baseLiveObs({
+              active: false,
+              completed_bridge_receipt: {
+                seq: 1,
+                activation_id: 'act-zero-step',
+                handoff_reason: 'disarmed_by_bridge',
+                targets_confirmed_dead: ['505'],
+                steps: 0,
+                actions_dispatched: 0,
+              },
+            }),
+            mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_zero_step',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resZeroStep.outcome, 'target_died_before_policy_step', 'zero-step cleanup receipt must never award victory');
+  assert.equal(resZeroStep.steps, 0);
+
+  // 15. Idle manual input (guard_stop_seq increment) arriving on the first in-game heartbeat of a
+  //     connecting join MUST NOT cancel the join before arrival verification succeeds!
+  const bJoinManual = new GameBridge();
+  bJoinManual.exchange({
+    session: 's-join-fe',
+    seq: 1,
+    lifecycle: 'frontend',
+    observation: { player: null, world: null, native_rl: { guard_stop_seq: 0 } },
+    results: [],
+  });
+  const joinJob = bJoinManual.command('join', { host: '127.0.0.1', port: 10999 });
+  bJoinManual.exchange({
+    session: 's-join-fe',
+    seq: 2,
+    lifecycle: 'frontend',
+    observation: { player: null, world: null, native_rl: { guard_stop_seq: 0 } },
+    results: [{ id: joinJob.id, status: 'succeeded', result: { connection_started: true } }],
+  });
+  assert.equal(bJoinManual.action(joinJob.id).status, 'connecting');
+  bJoinManual.exchange({
+    session: 's-join-game',
+    seq: 1,
+    lifecycle: 'in_game',
+    observation: {
+      world: { shard: 'overworld', server_name: 'dev' },
+      player: { prefab: 'wilson', controls_enabled: true, health: { current: 150, max: 150 }, movement_prediction: false },
+      native_rl: { active: false, ambush_armed: false, guard_stop_seq: 1, guard_stop_reason: 'revoked' },
+    },
+    results: [],
+  });
+  assert.equal(bJoinManual.action(joinJob.id).status, 'succeeded', 'idle manual input on first in-game heartbeat must not cancel pending join arrival verification');
+
+  // 16. Explicit unscoped dst_native_rl_mode({ active: false, ambush_armed: false }) between
+  //     preflight and trial arming MUST advance bridge_stop_seq and block arming!
+  const bExplicitDisarmFence = new GameBridge();
+  bExplicitDisarmFence.exchange({ session: 's-edfence', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let injectedExplicitDisarm = false;
+  const resExplicitFence = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active && !injectedExplicitDisarm) {
+          injectedExplicitDisarm = true;
+          bExplicitDisarmFence.setNativeRlMode({ active: false, ambush_armed: false });
+        }
+        return bExplicitDisarmFence.setNativeRlMode(args);
+      }
+      if (name === 'dst_observe') return bExplicitDisarmFence.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_explicit_disarm_fence',
+    pollIntervalMs: 1,
+  });
+  assert.equal(bExplicitDisarmFence.nativeRlMode.active, false, 'explicit unscoped disarm before arming must block trial startup');
+  assert.equal(resExplicitFence.activation_id, null);
+  assert.equal(resExplicitFence.aborted_before_arm, true);
+  assert.equal(resExplicitFence.outcome, 'stopped_by_agent');
+  assert.equal(resExplicitFence.cancelled_by_operator, true);
+
+  // 17. Pre-policy target death observed at step=0 / actions_dispatched=0 MUST stay
+  //     target_died_before_policy_step EVEN IF Lua ticks extra steps before cleanup disarm
+  //     so the late cleanup receipt reports positive steps!
+  let preDeathObs = 0;
+  let preDeathDisarmed = false;
+  const resPreDeathLateReceipt = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return { ok: true };
+      if (name === 'dst_native_rl_mode') {
+        if (args.active) return { active: true, activation_id: 'act-predeath-late', ack_guard_stop_seq: 0, bridge_stop_seq: 0 };
+        preDeathDisarmed = true;
+        return { active: false };
+      }
+      if (name === 'dst_observe') {
+        preDeathObs += 1;
+        if (preDeathObs === 1) {
+          return { connected: true, session: 's-predeath', lifecycle: 'in_game', observation: baseLiveObs() };
+        }
+        if (!preDeathDisarmed) {
+          return {
+            connected: true,
+            session: 's-predeath',
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs({ active: true, activation_id: 'act-predeath-late', step: 0, actions_dispatched: 0 }),
+              mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+            },
+          };
+        }
+        // Client ran 4 extra ticks before receiving the cleanup disarm!
+        return {
+          connected: true,
+          session: 's-predeath',
+          lifecycle: 'in_game',
+          observation: {
+            ...baseLiveObs({
+              active: false,
+              completed_bridge_receipt: {
+                seq: 1,
+                activation_id: 'act-predeath-late',
+                handoff_reason: 'disarmed_by_bridge',
+                targets_confirmed_dead: ['505'],
+                steps: 4,
+                actions_dispatched: 4,
+              },
+            }),
+            mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+          },
+        };
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_predeath_late_receipt',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resPreDeathLateReceipt.outcome, 'target_died_before_policy_step', 'late receipt with extra ticks must NOT overwrite a confirmed pre-policy target death with victory');
+
+  // 18. Ownership rejection (require_idle) MUST happen BEFORE calling resetPolicy or dst_demo_record
+  //     so a refused trial never wipes an active HTTP encounter's policy state or stops its recording!
+  const bSharedGuard = new GameBridge();
+  bSharedGuard.exchange({
+    session: 's-shared-guard',
+    seq: 1,
+    lifecycle: 'in_game',
+    observation: baseLiveObs({ active: true, origin: 'hud', activation_id: 'cm-hud-shared' }),
+    results: [],
+  });
+  const resetCalls = [];
+  const demoCalls = [];
+  const resSharedGuard = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') {
+        demoCalls.push(args);
+        return { ok: true };
+      }
+      if (name === 'dst_native_rl_mode') return bSharedGuard.setNativeRlMode(args);
+      if (name === 'dst_observe') return bSharedGuard.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    resetPolicy: async body => {
+      resetCalls.push(body);
+      return { ok: true };
+    },
+    scenario,
+    backend: 'http',
+    policyBase: 'http://127.0.0.1:8771',
+    policyPort: 8771,
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_shared_guard',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resSharedGuard.aborted_before_arm, true);
+  assert.equal(resSharedGuard.outcome, 'ownership_changed');
+  assert.equal(resetCalls.length, 0, 'refused trial must NEVER call resetPolicy on shared serve.py');
+  assert.equal(demoCalls.length, 0, 'refused trial must NEVER start or stop dst_demo_record');
+
+  // 19. Scoreboard lag_compensation_off MUST be derived from actual evidence (false on
+  //     aborted_lag_compensation_not_off, never hardcoded true)!
+  const suiteLagViolOut = await mkdtemp(join(tmpdir(), 'dst-suite-lagviol-'));
+  try {
+    const bSuiteLag = new GameBridge();
+    bSuiteLag.exchange({ session: 's-suitelag', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+    const { scoreboard } = await runLiveTrialSuite({
+      suite: 'overworld',
+      scenarios: ['spider'],
+      backend: 'lua',
+      hz: 10,
+      outDir: suiteLagViolOut,
+      pollIntervalMs: 1,
+      callTool: async (name, args = {}) => {
+        if (name === 'dst_demo_record') return { ok: true };
+        if (name === 'dst_native_rl_mode') {
+          const res = bSuiteLag.setNativeRlMode(args);
+          if (args.active) {
+            bSuiteLag.exchange({
+              session: 's-suitelag',
+              seq: 2,
+              lifecycle: 'in_game',
+              observation: {
+                ...baseLiveObs(),
+                player: { health: { current: 150, max: 150 }, movement_prediction: true },
+              },
+              results: [],
+            });
+          }
+          return res;
+        }
+        if (name === 'dst_observe') return bSuiteLag.snapshot();
+        throw new Error(`Unexpected tool ${name}`);
+      },
+    });
+    assert.equal(scoreboard.trials[0].outcome, 'aborted_lag_compensation_not_off');
+    assert.equal(scoreboard.trials[0].lag_compensation_off, false);
+    assert.equal(scoreboard.lag_compensation_off, false, 'scoreboard must report lag_compensation_off=false when any trial hit a lag-comp violation');
+  } finally {
+    await rm(suiteLagViolOut, { recursive: true, force: true });
+  }
+
+  // 20. HTTP trial MUST NOT call resetPolicy after arming (racing step 0's reset_hidden=true);
+  //     resetPolicy runs ONLY once in post-disarm cleanup scoped to (session, activation_id)!
+  const bNoRaceReset = new GameBridge();
+  bNoRaceReset.exchange({ session: 's-norace', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const resetOrder = [];
+  let noRacePolls = 0;
+  const resNoRace = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return bNoRaceReset.setDemoRecord(args);
+      if (name === 'dst_native_rl_mode') {
+        resetOrder.push(args.active ? 'arm' : 'disarm');
+        return bNoRaceReset.setNativeRlMode(args);
+      }
+      if (name === 'dst_observe') {
+        noRacePolls += 1;
+        if (noRacePolls === 2) {
+          bNoRaceReset.exchange({
+            session: 's-norace',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: baseLiveObs({
+              active: false,
+              completed_bridge_receipt: {
+                seq: 1,
+                activation_id: bNoRaceReset.nativeRlMode.activation_id,
+                handoff_reason: 'targets_defeated',
+                targets_confirmed_dead: ['505'],
+                steps: 5,
+              },
+            }),
+            results: [],
+          });
+        }
+        return bNoRaceReset.snapshot();
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    resetPolicy: async body => {
+      resetOrder.push({ reset: body });
+      return { ok: true };
+    },
+    scenario,
+    backend: 'http',
+    policyBase: 'http://127.0.0.1:8771',
+    policyPort: 8771,
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_norace_reset',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resNoRace.outcome, 'victory');
+  assert.equal(resetOrder.filter(x => typeof x === 'object').length, 1, 'resetPolicy must only run once during post-disarm cleanup');
+  assert.equal(resetOrder[0], 'arm');
+  assert.equal(resetOrder[1], 'disarm');
+  assert.deepEqual(resetOrder[2], { reset: { session: 's-norace', activation_id: resNoRace.activation_id } });
+
+  // 21. External dst_stop disarm returning a 1-step disarmed_by_bridge receipt with confirmed
+  //     dead targets MUST stay stopped_by_agent (never promoted to victory)!
+  const bExtStopDead = new GameBridge();
+  bExtStopDead.exchange({ session: 's-extdead', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  const resExtStopDead = await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return bExtStopDead.setDemoRecord(args);
+      if (name === 'dst_native_rl_mode') {
+        const res = bExtStopDead.setNativeRlMode(args);
+        if (args.active) {
+          const stopJob = bExtStopDead.command('stop', {});
+          bExtStopDead.exchange({
+            session: 's-extdead',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: {
+              ...baseLiveObs({
+                active: false,
+                completed_bridge_receipt: {
+                  seq: 1,
+                  activation_id: res.activation_id,
+                  handoff_reason: 'disarmed_by_bridge',
+                  targets_confirmed_dead: ['505'],
+                  steps: 1,
+                  actions_dispatched: 1,
+                },
+              }),
+              mobs: [{ target_id: '505', prefab: 'spider', dead: true }],
+            },
+            results: [{ id: stopJob.id, status: 'succeeded', result: { stopped: true } }],
+          });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') return bExtStopDead.snapshot();
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_ext_stop_dead',
+    pollIntervalMs: 1,
+  });
+  assert.equal(resExtStopDead.outcome, 'stopped_by_agent', 'external stop receipt with dead target must stay stopped_by_agent, never victory');
+  assert.equal(resExtStopDead.cancelled_by_operator, true);
+  assert.equal(resExtStopDead.operator_stop_reason, 'stopped_by_agent');
+
+  // 22. Demo recording ownership: (a) if another recording starts between obs0 and trial arming,
+  //     require_idle refuses to overwrite it and cleanup leaves it active; (b) if another recording
+  //     replaces the trial's recording mid-trial, expected_run_id prevents cleanup from stopping it!
+  const bRecRace = new GameBridge();
+  bRecRace.exchange({ session: 's-recrace', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let recPolls = 0;
+  await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return bRecRace.setDemoRecord(args);
+      if (name === 'dst_native_rl_mode') {
+        const res = bRecRace.setNativeRlMode(args);
+        if (args.active) {
+          // Another client starts a recording right before the trial acquires the recorder!
+          bRecRace.setDemoRecord({ active: true, run_id: 'other-human-rec', source: 'human', hz: 20, schema: 'arena' });
+        }
+        return res;
+      }
+      if (name === 'dst_observe') {
+        recPolls += 1;
+        if (recPolls === 2) {
+          bRecRace.exchange({
+            session: 's-recrace',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: baseLiveObs({
+              active: false,
+              completed_bridge_receipt: {
+                seq: 1,
+                activation_id: bRecRace.nativeRlMode.activation_id,
+                handoff_reason: 'targets_defeated',
+                targets_confirmed_dead: ['505'],
+                steps: 3,
+              },
+            }),
+            results: [],
+          });
+        }
+        return bRecRace.snapshot();
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_rec_race',
+    pollIntervalMs: 1,
+  });
+  assert.equal(bRecRace.demoRecord.active, true, 'pre-existing recording started after obs0 must NOT be overwritten or stopped by trial');
+  assert.equal(bRecRace.demoRecord.run_id, 'other-human-rec');
+
+  const bRecReplaced = new GameBridge();
+  bRecReplaced.exchange({ session: 's-recrep', seq: 1, lifecycle: 'in_game', observation: baseLiveObs(), results: [] });
+  let repPolls = 0;
+  await executeLiveTrialCase({
+    callTool: async (name, args = {}) => {
+      if (name === 'dst_demo_record') return bRecReplaced.setDemoRecord(args);
+      if (name === 'dst_native_rl_mode') return bRecReplaced.setNativeRlMode(args);
+      if (name === 'dst_observe') {
+        repPolls += 1;
+        if (repPolls === 2) {
+          // Another recording replaces the trial recording mid-combat!
+          bRecReplaced.setDemoRecord({ active: true, run_id: 'newer-other-rec', source: 'bot', hz: 20, schema: 'arena' });
+          bRecReplaced.exchange({
+            session: 's-recrep',
+            seq: 2,
+            lifecycle: 'in_game',
+            observation: baseLiveObs({
+              active: false,
+              completed_bridge_receipt: {
+                seq: 1,
+                activation_id: bRecReplaced.nativeRlMode.activation_id,
+                handoff_reason: 'targets_defeated',
+                targets_confirmed_dead: ['505'],
+                steps: 3,
+              },
+            }),
+            results: [],
+          });
+        }
+        return bRecReplaced.snapshot();
+      }
+      throw new Error(`Unexpected tool ${name}`);
+    },
+    scenario,
+    backend: 'lua',
+    timeoutSec: 5,
+    outDir: '/tmp',
+    stamp: 'test_rec_replaced',
+    pollIntervalMs: 1,
+  });
+  assert.equal(bRecReplaced.demoRecord.active, true, 'newer recording replacing trial recording must NOT be stopped by trial cleanup');
+  assert.equal(bRecReplaced.demoRecord.run_id, 'newer-other-rec');
 });

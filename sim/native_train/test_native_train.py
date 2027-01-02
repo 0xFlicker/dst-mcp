@@ -4,6 +4,7 @@ import contextlib
 import ctypes as ct
 import io
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -1707,8 +1708,8 @@ class EvaluationTests(unittest.TestCase):
             ppo_main(["--shard", "all", "--stage", "stage_a", "--real-lua",
                       "--pool-options", '{"shard":"caves"}'])
         cfg = tr.call_args.args[0]
-        self.assertEqual(cfg.pool_options["scenario_mix"], list(CAVES_STAGE_A))
-        self.assertEqual(cfg.eval_pool_options["scenario_mix"], list(CAVES_STAGE_A))
+        self.assertEqual(list(cfg.pool_options["scenario_mix"]), list(CAVES_STAGE_A))
+        self.assertEqual(list(cfg.eval_pool_options["scenario_mix"]), list(CAVES_STAGE_A))
 
     def test_recorder_protocol_error_reaps_child_and_reports_stderr(self):
         script = ("import sys, time; sys.stderr.write('x'*100000 + 'bad frame\\n'); "
@@ -3734,6 +3735,1753 @@ class LiveServeAndEncoderTests(unittest.TestCase):
             # Standalone Workshop zero-HTTP audit invariants
             for forbidden in ("QueryServer", "127.0.0.1", "localhost", "http://"):
                 self.assertNotIn(forbidden, text)
+
+    def test_sealed_and_test_guardian_banks_rejected_by_training_and_validation(self):
+        from sim.native_train.env import check_guardian_bank
+        from sim.native_train.ppo import PPOConfig
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            sealed_dir = root / "sealed"
+            sealed_dir.mkdir()
+            sealed_val = sealed_dir / "val.json"
+            sealed_val.write_text(json.dumps({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "val",
+                "rooms": [{"id": "a" * 64}],
+            }), encoding="utf-8")
+
+            test_split = root / "rooms_eval.json"
+            test_split.write_text(json.dumps({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "test",
+                "rooms": [{"id": "b" * 64}],
+            }), encoding="utf-8")
+
+            sealed_flag = root / "rooms_flag.json"
+            sealed_flag.write_text(json.dumps({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "val",
+                "sealed": True,
+                "rooms": [{"id": "c" * 64}],
+            }), encoding="utf-8")
+
+            valid_val = root / "val.json"
+            valid_val.write_text(json.dumps({
+                "schema": "dst_guardian_rooms_v2",
+                "split": "val",
+                "rooms": [{"id": "d" * 64}],
+            }), encoding="utf-8")
+
+            check_guardian_bank(valid_val, "val")
+            from sim.native_train.eval import validation_configs
+            for blocked in (sealed_val, test_split, sealed_flag):
+                with self.assertRaises(ValueError):
+                    check_guardian_bank(blocked, "val")
+                with self.assertRaises(ValueError):
+                    PPOConfig(shard="caves", eval_pool_options={"arena_bank_path": str(blocked)})
+                with self.assertRaises(ValueError):
+                    PPOConfig(shard="caves", pool_options={"arena_bank_path": str(blocked)})
+                # Authorized standalone locked test evaluation MUST succeed.
+                check_guardian_bank(blocked, "val", allow_locked_test=True)
+                cfgs = validation_configs(
+                    "caves", 1, 1_500_000, True,
+                    {
+                        "scenario_mix": ["ancient_guardian"],
+                        "arena_bank_path": str(blocked),
+                        "allow_locked_test_eval": True,
+                        "enable_priv_obs": False,
+                    },
+                )
+                self.assertEqual(len(cfgs), 1)
+
+            # Explicit Guardian lane_scenarios (both with AND without redundant pool_options.shard)
+            # MUST normalize into a SINGLE 2-lane ancient_guardian config (not 4 episodes across 2 pools),
+            # and resolve_effective_shard must resolve lane_scenarios consistently (rejecting conflicts
+            # and narrowing `--shard all` to the lanes' actual shard)!
+            from sim.native_train.eval import resolve_effective_shard
+            self.assertEqual(
+                resolve_effective_shard("all", {"lane_scenarios": ["ancient_guardian", "ancient_guardian"]}),
+                "caves",
+            )
+            self.assertEqual(
+                resolve_effective_shard("all", {"lane_scenarios": ["ow_s1_spider_zero_hit", "ow_s1_hound_types"]}),
+                "overworld",
+            )
+            with self.assertRaisesRegex(ValueError, "lane_scenarios conflicts with shard 'caves'"):
+                resolve_effective_shard("caves", {"lane_scenarios": ["ow_s1_spider_zero_hit"]})
+            for extra in ({"shard": "caves"}, {}):
+                lane_cfgs = validation_configs(
+                    "caves", 2, 1_500_000, True,
+                    {
+                        **extra,
+                        "lane_scenarios": ["ancient_guardian", "ancient_guardian"],
+                        "arena_bank_path": str(valid_val),
+                    },
+                )
+                self.assertEqual(len(lane_cfgs), 1)
+                self.assertEqual(lane_cfgs[0].num_envs, 2)
+                self.assertEqual(lane_cfgs[0].spec.name, "ancient_guardian")
+
+            # Resuming a Guardian-only lane_scenarios PPO run with enable_priv_obs=True MUST accept
+            # its own 13-element Guardian best.pt score!
+            ag_lane_dir = valid_val.parent / "ag_lane_resume"
+            ag_lane_opts = {
+                "lane_scenarios": ["ancient_guardian", "ancient_guardian"],
+                "arena_bank_path": str(valid_val),
+                "enable_priv_obs": True,
+            }
+            ag_lane_cfg = PPOConfig(
+                shard="caves", num_envs=2, total_steps=4, rollout_len=2, bptt_len=2,
+                ppo_epochs=1, num_minibatches=1, eval_every=1, eval_episodes=2, eval_steps=1,
+                eval_telemetry=False, real_lua=True, require_zero_charlie_best=False,
+                device="cpu", out_dir=ag_lane_dir, model=SMALL,
+                pool_options=ag_lane_opts, eval_pool_options=ag_lane_opts,
+            )
+            ag_report = dict(
+                label="ag-lane", backend="real_lua", split="validation_seeds", deterministic=True,
+                schema_version="dst_native_v1.2", obs_spec=list(OBS_SPEC), health_pass=True,
+                overall=dict(
+                    n=2, steps=10, win_rate=0.0, avg_return=1.0, clean_win_rate=0.0,
+                    avg_dmg_first_5s=0.0, death_rate=1.0, truncated=0, avg_dmg_taken=50.0,
+                    avg_hits_taken=1.0, avg_armor_lost=0.0, avg_food_lost=0.0, avg_hp_last_seen=0.0,
+                    avg_steps=5.0, illegal_action_attempts=0, action_ok_rate=1.0, takeover_rate=0.0,
+                    nonfinite_observations=0, charlie_hits=0, charlie_episodes=0,
+                    safe_wins=0, safe_win_rate=0.0, struck_wins=0,
+                    charlie_telemetry_available=True, avg_guardian_preterminal_depletion=0.25,
+                ),
+                verb_census=[], buried_verbs=[], spammed_verbs=[], tiers={},
+                standoff={"passed": 32, "total": 32}, worst_episodes={}, episodes=[],
+                passed=False, exported_replays=[],
+            )
+            with DstNativePool(num_envs=2) as shape_p:
+                sb = shape_p.reset()
+            mock_ag_pool = Mock(
+                scenarios=[SCENARIOS[2], SCENARIOS[2]],
+                num_envs=2,
+                priv_obs=None,
+                outcomes=np.array([2, 2], np.uint8),
+                step_damage=np.zeros(2, np.float32),
+                step_charlie_hits=np.zeros(2, np.uint32),
+                ticks_per_step=2,
+                supports_next_seeds=False,
+            )
+            mock_ag_pool.reset.return_value = sb
+            mock_ag_pool.step.return_value = (*sb, np.zeros(2, np.float32), np.array([1, 1], np.uint8))
+            with patch("sim.native_train.ppo.evaluate_policy", return_value=ag_report), \
+                 patch("sim.native_train.ppo.format_behavior_runner_report", return_value="ok"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                _, st_ag1 = train_ppo(ag_lane_cfg, pool=mock_ag_pool)
+                self.assertEqual(len(st_ag1["best_score"]), 13)
+                _, st_ag2 = train_ppo(
+                    replace(ag_lane_cfg, total_steps=8, resume=ag_lane_dir / "latest.pt"),
+                    pool=mock_ag_pool,
+                )
+                self.assertEqual(len(st_ag2["best_score"]), 13)
+            # Fixed survival + combat lane_scenarios with max_episode_steps MUST be accepted (not ambiguous)!
+            mixed_fixed_cfgs = validation_configs(
+                "overworld", 2, 1_500_000, True,
+                {
+                    "lane_scenarios": ["overworld_survival", "spider_combat"],
+                    "max_episode_steps": 100,
+                },
+            )
+            self.assertEqual(len(mixed_fixed_cfgs), 1)
+            self.assertEqual(mixed_fixed_cfgs[0].num_envs, 2)
+            # Mixed Guardian + non-Guardian lane_scenarios with arena_bank_path MUST be rejected!
+            with self.assertRaisesRegex(ValueError, "ancient_guardian.*separate worldgen arena pool"):
+                validation_configs(
+                    "caves", 2, 1_500_000, True,
+                    {
+                        "shard": "caves",
+                        "lane_scenarios": ["ancient_guardian", "cv_s1_bat_group"],
+                        "arena_bank_path": str(valid_val),
+                    },
+                )
+
+            # Mutating original option dicts after constructing PPOConfig MUST NOT affect frozen config,
+            # and direct mutation on cfg.eval_pool_options / cfg.pool_options MUST raise TypeError!
+            caller_eval_opts = {"scenario_mix": ["ancient_guardian"], "arena_bank_path": str(valid_val)}
+            caller_train_opts = {"scenario_mix": ["ancient_guardian"], "arena_bank_path": str(valid_val)}
+            cfg_frozen = PPOConfig(
+                shard="caves", real_lua=True,
+                pool_options=caller_train_opts,
+                eval_pool_options=caller_eval_opts,
+            )
+            caller_eval_opts["allow_locked_test_eval"] = True
+            caller_eval_opts["arena_bank_path"] = str(sealed_val)
+            caller_eval_opts["scenario_mix"].append("cv_s1_bat_group")
+            self.assertNotIn("allow_locked_test_eval", cfg_frozen.eval_pool_options)
+            self.assertEqual(cfg_frozen.eval_pool_options["arena_bank_path"], str(valid_val))
+            self.assertEqual(cfg_frozen.eval_pool_options["scenario_mix"], ("ancient_guardian",))
+            with self.assertRaises(TypeError):
+                cfg_frozen.eval_pool_options["allow_locked_test_eval"] = True
+            # Even bypassing __post_init__ via object.__setattr__ MUST be rejected at train_ppo() entry!
+            tampered_cfg = replace(cfg_frozen)
+            object.__setattr__(
+                tampered_cfg,
+                "eval_pool_options",
+                {"allow_locked_test_eval": True, "arena_bank_path": str(sealed_val)},
+            )
+            with self.assertRaisesRegex(ValueError, "allow_locked_test_eval"):
+                train_ppo(tampered_cfg)
+
+    def test_locked_test_eval_report_distinguished_from_validation(self):
+        from sim.native_train.behavior_runner import VerbCensus, build_report, format_behavior_runner_report
+        from sim.native_train.eval import _is_verified_locked_test_bank, main as eval_main
+        from sim.native_train import OBS_SPEC
+
+        ep = dict(
+            scenario="ow_s1_spider_zero_hit",
+            seed=1_500_000,
+            steps=10,
+            return_=1.0,
+            outcome="victory",
+            won=True,
+            damage_taken=0.0,
+            damage_first_5s=0.0,
+            hp_drops=0,
+            armor_lost=0.0,
+            food_lost=0.0,
+            last_visible_hp=150.0,
+            charlie_hits=0,
+            charlie_telemetry_available=True,
+        )
+        ep["return"] = ep.pop("return_")
+        census = VerbCensus()
+        standoff = {"passed": 32, "total": 32}
+
+        val_rep = build_report([ep], census, standoff, spec=OBS_SPEC, label="val")
+        self.assertEqual(val_rep["split"], "validation_seeds")
+        self.assertFalse(val_rep["locked_test"])
+        self.assertNotIn("arena_bank_name", val_rep)
+        self.assertIn("deterministic held-out seeds", format_behavior_runner_report(val_rep))
+
+        locked_rep = build_report(
+            [ep], census, standoff, spec=OBS_SPEC, label="locked",
+            split="locked_test", locked_test=True, arena_bank_name="test.bin",
+        )
+        self.assertEqual(locked_rep["split"], "locked_test")
+        self.assertTrue(locked_rep["locked_test"])
+        self.assertEqual(locked_rep["arena_bank_name"], "test.bin")
+        self.assertIn("ONE-SHOT LOCKED TEST", format_behavior_runner_report(locked_rep))
+
+        def _make_dstca001(
+            split: int,
+            archetypes_by_shard: dict[int, list[int]] | None = None,
+            *,
+            caves_spawn: tuple[float, float, float, int] = (0.0, 0.0, 1.0, 0),
+            caves_obstacle: tuple[float, float, float] | None = None,
+            caves_passable_rows: range | None = None,
+        ) -> bytes:
+            import struct as _struct
+            by_shard = (
+                {0: list(range(0, 9)), 1: list(range(9, 15))}
+                if archetypes_by_shard is None
+                else archetypes_by_shard
+            )
+            records = []
+            passable_full = b"\xff" * 512
+            if caves_passable_rows is None:
+                caves_passable = passable_full
+            else:
+                caves_passable = b"".join(
+                    (b"\xff" * 8 if r in caves_passable_rows else b"\x00" * 8)
+                    for r in range(64)
+                )
+            zeros_512 = b"\x00" * 512
+            spawns = [_struct.pack("<fffBBxx", 0.0, 0.0, 1.0, 0, 0)]
+            if caves_spawn != (0.0, 0.0, 1.0, 0):
+                spawns.append(_struct.pack("<fffBBxx", caves_spawn[0], caves_spawn[1], caves_spawn[2], caves_spawn[3], 0))
+            obstacles = []
+            if caves_obstacle is not None:
+                obstacles.append(_struct.pack("<fffBBxx", caves_obstacle[0], caves_obstacle[1], caves_obstacle[2], 0, 0))
+            idx = 0
+            for shard_code, archs in by_shard.items():
+                is_caves = shard_code == 1
+                sp_off = 1 if (is_caves and len(spawns) > 1) else 0
+                ob_cnt = len(obstacles) if is_caves else 0
+                pgrid = caves_passable if is_caves else passable_full
+                for arch in archs:
+                    rec_hdr = _struct.pack(
+                        "<IBBBB5f9I",
+                        idx, split, shard_code, 0, arch,
+                        64.0, 1.0, -32.0, -32.0, 1.0,
+                        1, 0, ob_cnt, 0, 0, 0, 0, sp_off, 1,
+                    )
+                    records.append(rec_hdr + pgrid + zeros_512 + zeros_512)
+                    idx += 1
+            header = (
+                b"DSTCA001"
+                + _struct.pack("<12I", 1, split, len(records), len(obstacles), 0, 0, len(spawns), 1600, 16, 16, 16, 16)
+                + b"\x00" * 8
+            )
+            return header + b"".join(records) + b"".join(obstacles) + b"".join(spawns)
+
+        with tempfile.TemporaryDirectory() as td:
+            td_path = Path(td)
+            # Synthetic structurally valid DSTCA001 banks: split=0 (train) vs split=2 (locked test)
+            train_bin = td_path / "train.bin"
+            train_bin.write_bytes(_make_dstca001(0))
+            test_bin = td_path / "test.bin"
+            test_bin.write_bytes(_make_dstca001(2))
+            # Guardian banks: unsealed val vs sealed val
+            unsealed_val = td_path / "val.json"
+            unsealed_val.write_text(json.dumps({"schema": "dst_guardian_rooms_v2", "split": "val", "rooms": []}), encoding="utf-8")
+            sealed_dir = td_path / "sealed"
+            sealed_dir.mkdir()
+            sealed_val = sealed_dir / "val.json"
+            sealed_val.write_text(json.dumps({"schema": "dst_guardian_rooms_v2", "split": "val", "rooms": []}), encoding="utf-8")
+
+            # Flag alone without a real locked bank (or with train.bin, val.bin symlinked as test.bin, sealed symlink to unsealed val.json, sealed train.json, unsealed val, or real_lua=False) MUST NOT be labeled locked_test!
+            val_bin = td_path / "val.bin"
+            val_bin.write_bytes(_make_dstca001(1))
+            sealed_train_json = sealed_dir / "train.json"
+            sealed_train_json.write_text(json.dumps({"schema": "dst_guardian_rooms_v2", "split": "train", "rooms": []}), encoding="utf-8")
+            self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True}, True))
+            self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(train_bin)}, True))
+            self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(sealed_train_json)}, True))
+            self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(unsealed_val)}, True))
+            self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, False))
+            self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": False, "arena_bank_path": str(test_bin)}, True))
+            # Verified split-2 DSTCA001, sealed split-1 DSTCA001 (case-insensitive SEALED alias),
+            # and sealed Guardian bank MUST return True!
+            sealed_val_bin = sealed_dir / "val.bin"
+            sealed_val_bin.write_bytes(_make_dstca001(1))
+            self.assertTrue(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True))
+            self.assertTrue(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(sealed_val_bin)}, True))
+            self.assertTrue(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(sealed_val)}, True))
+            upper_sealed_alias = td_path / "SEALED" / "val.bin"
+            if upper_sealed_alias.is_file():
+                # Case-insensitive filesystem (macOS/Windows): caller-cased SEALED/val.bin MUST still
+                # be classified as locked!
+                self.assertTrue(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(upper_sealed_alias)}, True))
+            else:
+                # Case-sensitive filesystem (Linux): explicit SEALED/ directory MUST also be classified locked!
+                upper_sealed_alias.parent.mkdir(parents=True, exist_ok=True)
+                upper_sealed_alias.write_bytes(sealed_val_bin.read_bytes())
+                self.assertTrue(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(upper_sealed_alias)}, True))
+            from sim.native_train.env import is_locked_bank_path
+            self.assertTrue(is_locked_bank_path(td_path / "TEST.bin"))
+            self.assertTrue(is_locked_bank_path(td_path / "SEALED" / "val.bin"))
+
+            def _try_symlink(link_path: Path, target_path: Path) -> Path | None:
+                try:
+                    link_path.parent.mkdir(parents=True, exist_ok=True)
+                    link_path.symlink_to(target_path)
+                    return link_path
+                except OSError:
+                    return None
+
+            train_named_test = _try_symlink(td_path / "symlink_dir" / "test.bin", train_bin)
+            val_as_test_link = _try_symlink(td_path / "symlink_val_dir" / "test.bin", val_bin)
+            sealed_link_to_unsealed = _try_symlink(sealed_dir / "unsealed_alias.json", unsealed_val)
+            sealed_symlink = _try_symlink(td_path / "guardian_locked_link", sealed_val)
+            if train_named_test is not None:
+                self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(train_named_test)}, True))
+            if val_as_test_link is not None:
+                self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(val_as_test_link)}, True))
+            if sealed_link_to_unsealed is not None:
+                self.assertFalse(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(sealed_link_to_unsealed)}, True))
+            if sealed_symlink is not None:
+                self.assertTrue(_is_verified_locked_test_bank({"allow_locked_test_eval": True, "arena_bank_path": str(sealed_symlink)}, True))
+
+            # eval.py:main atomically reserves per-checkpoint/bank locked paths keyed by resolved artifact
+            # identity so symlinks/copies cannot bypass duplicate detection and distinct best.pt runs do not collide!
+            from sim.native_train.eval import _default_eval_out_path
+            run_a = td_path / "run_a"
+            run_b = td_path / "run_b"
+            run_a.mkdir()
+            run_b.mkdir()
+            ckpt_a = run_a / "best.pt"
+            ckpt_b = run_b / "best.pt"
+            ckpt_a.write_bytes(b"checkpoint-A-weights")
+            ckpt_b.write_bytes(b"checkpoint-B-weights")
+
+            # Locked eval reservation directory must be anchored to the repository root (absolute path),
+            # independent of the process working directory.
+            from sim.native_train import eval as eval_mod
+            self.assertTrue(eval_mod._LOCKED_EVAL_DIR.is_absolute())
+            test_locked_dir = (td_path / ".local" / "native_train" / "locked_test_evals").resolve()
+            orig_cwd = os.getcwd()
+            os.chdir(td_path)
+            with patch.object(eval_mod, "_LOCKED_EVAL_DIR", test_locked_dir):
+              try:
+                # Symlinked bank alias resolves to the exact same locked reservation path as its target!
+                if sealed_symlink is not None:
+                    p_direct = _default_eval_out_path(
+                        ckpt_a, "caves", {"allow_locked_test_eval": True, "arena_bank_path": str(sealed_val)}, True,
+                    )
+                    p_alias = _default_eval_out_path(
+                        ckpt_a, "caves", {"allow_locked_test_eval": True, "arena_bank_path": str(sealed_symlink)}, True,
+                    )
+                    self.assertEqual(p_direct, p_alias, "symlink alias to sealed bank must resolve to identical reservation key")
+
+                # Distinct training runs with identically named best.pt produce distinct reservation paths!
+                ow_expected = _default_eval_out_path(
+                    ckpt_a, "overworld", {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+                ow_run_b = _default_eval_out_path(
+                    ckpt_b, "overworld", {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+                self.assertNotEqual(ow_expected, ow_run_b, "distinct best.pt checkpoints must not collide")
+
+                cv_expected = _default_eval_out_path(
+                    ckpt_b, "caves", {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                # Mutating ckpt_a AND test_bin on disk right after reservation MUST NOT cause load_checkpoint
+                # or evaluate_policy to read the new bytes: eval_main must pass the pinned BytesIO and pinned
+                # snapshot bank path matching ow_expected!
+                orig_test_bin_bytes = test_bin.read_bytes()
+                seen_loaded_bytes = []
+                seen_eval_bank_bytes = []
+                seen_eval_bank_paths = []
+                from sim.native_train import eval as eval_mod
+                real_reserve = eval_mod._reserve_locked_report_paths
+
+                def reserve_and_overwrite(path, eff_shard, ckpt_id, bank_id):
+                    created = real_reserve(path, eff_shard, ckpt_id, bank_id)
+                    ckpt_a.write_bytes(b"checkpoint-A-MUTATED-AFTER-RESERVE")
+                    test_bin.write_bytes(orig_test_bin_bytes + b"MUTATED")
+                    return created
+
+                def check_pinned_load(src, _device):
+                    self.assertTrue(hasattr(src, "read"), "locked eval must pass pinned BytesIO into load_checkpoint")
+                    seen_loaded_bytes.append(src.read())
+                    return (object(), {"steps": 1})
+
+                def assert_reserved_and_pinned_bank(*_args, **kwargs):
+                    self.assertTrue(ow_expected.exists(), "locked report path must be atomically reserved before evaluate_policy runs")
+                    eval_bank = Path(kwargs["pool_options"]["arena_bank_path"])
+                    seen_eval_bank_paths.append(eval_bank)
+                    seen_eval_bank_bytes.append(eval_bank.read_bytes())
+                    return locked_rep
+
+                with patch("sim.native_train.eval._reserve_locked_report_paths", side_effect=reserve_and_overwrite), \
+                     patch("sim.native_train.eval.load_checkpoint", side_effect=check_pinned_load), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=assert_reserved_and_pinned_bank), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_a), "--shard", "overworld", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                self.assertEqual(seen_loaded_bytes, [b"checkpoint-A-weights"], "load_checkpoint must receive the exact bytes hashed for reservation")
+                self.assertEqual(seen_eval_bank_bytes, [orig_test_bin_bytes], "evaluate_policy must receive the exact pinned arena bank bytes hashed for reservation")
+                self.assertEqual(seen_eval_bank_paths[0].name, test_bin.name)
+                self.assertNotEqual(seen_eval_bank_paths[0].resolve(), test_bin.resolve())
+                self.assertFalse(seen_eval_bank_paths[0].exists(), "pinned bank temp snapshot must be cleaned up after eval")
+                ckpt_a.write_bytes(b"checkpoint-A-weights")
+                test_bin.write_bytes(orig_test_bin_bytes)
+                self.assertTrue(ow_expected.exists())
+
+                # Overlapping shard scope (`--shard all` after `--shard overworld` for same ckpt_a + test_bin)
+                # MUST be rejected BEFORE load_checkpoint/evaluate_policy!
+                with patch("sim.native_train.eval.load_checkpoint") as mock_load_all, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_all:
+                    with self.assertRaises(FileExistsError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_a), "--shard", "all", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    mock_load_all.assert_not_called()
+                    mock_eval_all.assert_not_called()
+
+                # Reverse overlapping shard scope: `--shard all` on ckpt_c followed by `--shard overworld` or `--shard caves`!
+                ckpt_c = td_path / "ckpt_c.pt"
+                ckpt_c.write_bytes(b"checkpoint-C-weights")
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_c), "--shard", "all", "--stage", "full", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                for overlap_shard in ("overworld", "caves"):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_ov, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_ov:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_c), "--shard", overlap_shard, "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_ov.assert_not_called()
+                        mock_eval_ov.assert_not_called()
+
+                # Non-locked bank symlink retargeted to test.bin AFTER initial pin MUST still evaluate the
+                # pinned non-locked bytes (never silently running locked episodes into validation.json)!
+                mutable_bank = td_path / "mutable_val.bin"
+                mutable_bank.write_bytes(val_bin.read_bytes())
+                seen_val_bytes = []
+
+                def overwrite_then_load(_src, _device):
+                    mutable_bank.write_bytes(orig_test_bin_bytes)
+                    return (object(), {"steps": 1})
+
+                def record_val_bank(*_args, **kwargs):
+                    seen_val_bytes.append(Path(kwargs["pool_options"]["arena_bank_path"]).read_bytes())
+                    return val_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", side_effect=overwrite_then_load), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=record_val_bank), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_a), "--shard", "overworld", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(mutable_bank)}),
+                    ])
+                self.assertEqual(seen_val_bytes, [val_bin.read_bytes()], "non-locked bank with allow_locked_test_eval must still evaluate pinned snapshot")
+
+                # Missing or dangling arena_bank_path with allow_locked_test_eval MUST fail closed before load_checkpoint!
+                missing_bank = td_path / "does_not_exist_yet.bin"
+                with patch("sim.native_train.eval.load_checkpoint") as mock_load_miss, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_miss:
+                    with self.assertRaises(FileNotFoundError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_a), "--shard", "overworld", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(missing_bank)}),
+                        ])
+                    mock_load_miss.assert_not_called()
+                    mock_eval_miss.assert_not_called()
+
+                # Non-FileExistsError failure (e.g. OSError ENOSPC / KeyboardInterrupt) partway through
+                # _reserve_locked_report_paths MUST roll back every file created during that reservation!
+                partial_dir = td_path / "partial_res"
+                partial_out = partial_dir / "all_deadbeef0000_cafebabe0000.json"
+                real_open = Path.open
+                open_calls = {"n": 0}
+
+                def flaky_open(self_path, *args, **kwargs):
+                    if args and args[0] == "x":
+                        open_calls["n"] += 1
+                        if open_calls["n"] == 2:
+                            raise OSError("simulated ENOSPC on shard lock")
+                    return real_open(self_path, *args, **kwargs)
+
+                with patch.object(Path, "open", flaky_open):
+                    with self.assertRaisesRegex(OSError, "simulated ENOSPC"):
+                        eval_mod._reserve_locked_report_paths(partial_out, "all", "deadbeef0000", "cafebabe0000")
+                leftover = [p.name for p in partial_dir.glob("*") if not p.name.startswith(".coord_")]
+                self.assertEqual(leftover, [], "partial reservation failure must roll back all created marker/report files")
+
+                # First locked evaluation using explicit --out MUST still record constituent shard lockfiles
+                # so a subsequent default invocation without --out refuses to silently repeat held-out episodes!
+                ckpt_d = td_path / "ckpt_d.pt"
+                ckpt_d.write_bytes(b"checkpoint-D-weights")
+                custom_out = td_path / "custom_locked_report.json"
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_d), "--shard", "overworld", "--real-lua",
+                        "--out", str(custom_out),
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                self.assertTrue(custom_out.exists())
+                for repeat_shard in ("overworld", "all"):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_rep, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_rep:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_d), "--shard", repeat_shard, "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_rep.assert_not_called()
+                        mock_eval_rep.assert_not_called()
+
+                # Second run for the same artifact content (even copied/renamed to overworld.pt + copied bank!)
+                # must produce the EXACT same reservation path and raise FileExistsError BEFORE evaluate_policy runs!
+                ckpt_a_alias = _try_symlink(td_path / "alias_best.pt", ckpt_a)
+                ckpt_a_copy = td_path / "overworld.pt"
+                ckpt_a_copy.write_bytes(ckpt_a.read_bytes())
+                test_bin_copy = td_path / "renamed_locked_bank.bin"
+                test_bin_copy.write_bytes(test_bin.read_bytes())
+                self.assertEqual(
+                    ow_expected,
+                    _default_eval_out_path(
+                        ckpt_a_copy, "overworld",
+                        {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin_copy)}, True,
+                    ),
+                    "copied/renamed checkpoint and locked bank with identical bytes must share the same reservation key",
+                )
+                dup_pairs = [(ckpt_a_copy, test_bin_copy)]
+                if ckpt_a_alias is not None:
+                    dup_pairs.append((ckpt_a_alias, test_bin))
+                for dup_ckpt, dup_bank in dup_pairs:
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(dup_ckpt), "--shard", "overworld", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(dup_bank)}),
+                            ])
+                        mock_load.assert_not_called()
+                        mock_eval.assert_not_called()
+
+                # Cross-directory launch invariance: running from a different working directory MUST
+                # resolve to the exact same anchored `_LOCKED_EVAL_DIR` and reject duplicate default runs!
+                other_cwd = td_path / "subdir_launch"
+                other_cwd.mkdir()
+                os.chdir(other_cwd)
+                try:
+                    self.assertEqual(
+                        ow_expected,
+                        _default_eval_out_path(
+                            ckpt_a, "overworld",
+                            {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                        ),
+                    )
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_cwd, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_cwd:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_a), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_cwd.assert_not_called()
+                        mock_eval_cwd.assert_not_called()
+                finally:
+                    os.chdir(td_path)
+
+                # Multi-batch packing preflight: `--shard all --stage full --episodes-per-scenario 4
+                # --max-lanes 8` with `num_workers=1` fails on the mixed Overworld+Caves batch; preflight
+                # MUST reject it BEFORE reserving or consuming any locked shard!
+                ckpt_packfail = td_path / "ckpt_packfail.pt"
+                ckpt_packfail.write_bytes(b"checkpoint-PACKFAIL-weights")
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_pf, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_pf, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_pf:
+                    with self.assertRaisesRegex(ValueError, "num_workers=1.*2 required native pools"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_packfail), "--shard", "all", "--stage", "full",
+                            "--episodes-per-scenario", "4", "--max-lanes", "8", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(test_bin),
+                                "num_workers": 1,
+                            }),
+                        ])
+                    mock_res_pf.assert_not_called()
+                    mock_load_pf.assert_not_called()
+                    mock_eval_pf.assert_not_called()
+
+                # Typo in explicit scenario_mix (e.g. `cv_typo` alongside valid Overworld scenario)
+                # MUST fail fast in preflight BEFORE reserving or consuming any locked shard!
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_typo, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_typo, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_typo:
+                    with self.assertRaisesRegex(ValueError, "unknown real_lua scenario 'cv_typo'"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_packfail), "--shard", "all",
+                            "--episodes-per-scenario", "1", "--max-lanes", "1", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(test_bin),
+                                "scenario_mix": ["ow_s1_spider_zero_hit", "cv_typo"],
+                            }),
+                        ])
+                    mock_res_typo.assert_not_called()
+                    mock_load_typo.assert_not_called()
+                    mock_eval_typo.assert_not_called()
+
+                # Training mix collapse (size=1 < len(scenario_mix)) combining ancient_guardian with
+                # a non-Guardian scenario and a binary bank MUST still reject directly in scenario_configs!
+                with self.assertRaisesRegex(ValueError, "ancient_guardian.*separate worldgen arena pool"):
+                    scenario_configs(
+                        "caves", 1, 42, True,
+                        {"scenario_mix": ["ancient_guardian", "cv_s1_bat_group"], "arena_bank_path": str(train_bin)},
+                        training=True,
+                    )
+
+                # Concurrent explicit `--out` race: two threads racing on the exact same fresh
+                # checkpoint/bank where the losing thread immediately publishes `.done` MUST assign
+                # `locked_test_one_shot=True` to EXACTLY ONE caller and `locked_test_rerun=True` to
+                # the other (never both reruns, never both one-shot)!
+                import threading as _threading
+                ckpt_thr = td_path / "ckpt_thr_race.pt"
+                ckpt_thr.write_bytes(b"checkpoint-THR-RACE-weights")
+                thr_outs = [td_path / "thr_race_a.json", td_path / "thr_race_b.json"]
+                barrier = _threading.Barrier(2)
+                thr_errors: list[BaseException] = []
+                real_claim_exp = eval_mod._claim_explicit_locked_eval
+
+                def synced_claim(*c_args, **c_kwargs):
+                    barrier.wait(timeout=5.0)
+                    return real_claim_exp(*c_args, **c_kwargs)
+
+                def consume_immediately(*_args, **kwargs):
+                    kwargs["on_consumed"](("overworld",))
+                    return locked_rep
+
+                def worker_thread(out_file: Path):
+                    try:
+                        eval_main([
+                            "--checkpoint", str(ckpt_thr), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--out", str(out_file),
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    except BaseException as exc:
+                        thr_errors.append(exc)
+
+                with patch("sim.native_train.eval._claim_explicit_locked_eval", side_effect=synced_claim), \
+                     patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=consume_immediately), \
+                     patch("builtins.print"):
+                    threads = [_threading.Thread(target=worker_thread, args=(p,)) for p in thr_outs]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=10.0)
+                self.assertEqual(thr_errors, [], f"concurrent explicit eval raised unexpected errors: {thr_errors}")
+                thr_reports = [json.loads(p.read_text(encoding="utf-8")) for p in thr_outs]
+                one_shot_flags = sorted((r["locked_test_one_shot"], r["locked_test_rerun"]) for r in thr_reports)
+                self.assertEqual(
+                    one_shot_flags,
+                    [(False, True), (True, False)],
+                    "serialized claim must yield exactly one one-shot winner and one rerun even when loser publishes .done immediately",
+                )
+
+                # Cross-scope canonical report collision: explicit `--out` inside `_LOCKED_EVAL_DIR`
+                # MUST be rejected with PermissionError regardless of whether a default run holds a lock!
+                ckpt_xscope = td_path / "ckpt_xscope.pt"
+                ckpt_xscope.write_bytes(b"checkpoint-XSCOPE-weights")
+                all_xscope_expected = _default_eval_out_path(
+                    ckpt_xscope, "all",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                # Even BEFORE any default run starts (and even for a non-locked eval), explicit --out
+                # inside `_LOCKED_EVAL_DIR` MUST be rejected — including case-insensitive filesystem
+                # aliases like `.LOCAL/native_train/locked_test_evals/...` on macOS/Windows!
+                alias_parent = td_path / ".LOCAL" / "native_train" / "locked_test_evals"
+                with patch("sim.native_train.eval._try_claim_oneshot_markers") as mock_claim_pre, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_pre, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_pre:
+                    with self.assertRaisesRegex(PermissionError, "reserved locked-evaluation directory"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_xscope), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--out", str(all_xscope_expected),
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    with self.assertRaisesRegex(PermissionError, "reserved locked-evaluation directory"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_xscope), "--shard", "overworld",
+                            "--out", str(all_xscope_expected),
+                        ])
+                    # Verify filesystem-identity alias protection (case-insensitive macOS/Windows,
+                    # plus explicit symlink alias on case-sensitive Linux) both before and after
+                    # `_LOCKED_EVAL_DIR` exists!
+                    if (td_path / ".LOCAL").exists():
+                        with self.assertRaisesRegex(PermissionError, "reserved locked-evaluation directory"):
+                            eval_main([
+                                "--checkpoint", str(ckpt_xscope), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(alias_parent / all_xscope_expected.name),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                    dir_symlink = _try_symlink(td_path / "locked_alias_link", test_locked_dir.parent)
+                    if dir_symlink is not None:
+                        with self.assertRaisesRegex(PermissionError, "reserved locked-evaluation directory"):
+                            eval_main([
+                                "--checkpoint", str(ckpt_xscope), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(dir_symlink / "LOCKED_TEST_EVALS" / all_xscope_expected.name),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                    mock_claim_pre.assert_not_called()
+                    mock_load_pre.assert_not_called()
+                    mock_eval_pre.assert_not_called()
+
+                def explicit_overworld_targeting_all_report(*_args, **_kwargs):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_xs, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_xs:
+                        with self.assertRaises(PermissionError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_xscope), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(all_xscope_expected),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_xs.assert_not_called()
+                        mock_eval_xs.assert_not_called()
+                    return locked_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=explicit_overworld_targeting_all_report), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_xscope), "--shard", "all", "--stage", "full", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                self.assertTrue(all_xscope_expected.exists())
+
+                # Failure during evaluation must clean up the reserved placeholder so a retry is not blocked!
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=RuntimeError("boom")):
+                    with self.assertRaises(RuntimeError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_b), "--shard", "caves", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                self.assertFalse(cv_expected.exists(), "failed locked eval must clean up reserved placeholder")
+
+                # Failure during write_report AFTER evaluate_policy already succeeded MUST retain
+                # durable `.done` markers (so held-out test set cannot be silently re-evaluated)
+                # while removing any empty/partial reserved JSON placeholder on the default path!
+                ckpt_e = td_path / "ckpt_e.pt"
+                ckpt_e.write_bytes(b"checkpoint-E-weights")
+                e_expected = _default_eval_out_path(
+                    ckpt_e, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("sim.native_train.eval.write_report", side_effect=OSError("simulated ENOSPC on write_report")):
+                    with self.assertRaisesRegex(OSError, "simulated ENOSPC"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_e), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                self.assertFalse(e_expected.exists(), "failed write_report must not leave an empty reserved JSON file")
+                for repeat_shard in ("overworld", "all"):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_wfail, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_wfail:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_e), "--shard", repeat_shard, "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_wfail.assert_not_called()
+                        mock_eval_wfail.assert_not_called()
+
+                # Same for explicit --out: when evaluate_policy succeeds and write_report fails
+                # (e.g. unwritable path), durable `.done` markers must remain to block repeat runs!
+                ckpt_f = td_path / "ckpt_f.pt"
+                ckpt_f.write_bytes(b"checkpoint-F-weights")
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("sim.native_train.eval.write_report", side_effect=PermissionError("unwritable --out")):
+                    with self.assertRaises(PermissionError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_f), "--shard", "caves", "--stage", "full", "--real-lua",
+                            "--out", str(td_path / "unwritable.json"),
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                for repeat_shard in ("caves", "all"):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_ofail, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_ofail:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_f), "--shard", repeat_shard, "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_ofail.assert_not_called()
+                        mock_eval_ofail.assert_not_called()
+
+                # Invalid --worst-k 0 MUST fail fast before reserving or running any held-out episodes!
+                ckpt_wk = td_path / "ckpt_wk.pt"
+                ckpt_wk.write_bytes(b"checkpoint-WK-weights")
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_wk, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_wk, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_wk:
+                    with self.assertRaisesRegex(ValueError, "worst_k"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_wk), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--worst-k", "0",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    mock_res_wk.assert_not_called()
+                    mock_load_wk.assert_not_called()
+                    mock_eval_wk.assert_not_called()
+
+                # Bank/scenario incompatibility (e.g. `--shard caves --max-lanes 4` with `test.bin` and no
+                # `--stage`/`scenario_mix`, which would mix `caves_survival` with `ancient_guardian`) MUST
+                # fail fast BEFORE reserving or consuming any shard!
+                ckpt_badmix = td_path / "ckpt_badmix.pt"
+                ckpt_badmix.write_bytes(b"checkpoint-BADMIX-weights")
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_bm, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_bm, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_bm:
+                    with self.assertRaisesRegex(ValueError, "ancient_guardian.*separate worldgen arena pool"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_badmix), "--shard", "caves", "--max-lanes", "4", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    mock_res_bm.assert_not_called()
+                    mock_load_bm.assert_not_called()
+                    mock_eval_bm.assert_not_called()
+
+                # Passing a Guardian JSON bank to general Overworld scenarios MUST also fail fast!
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_json, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_json:
+                    with self.assertRaisesRegex(ValueError, "DSTCA001"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_badmix), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(sealed_val)}),
+                        ])
+                    mock_res_json.assert_not_called()
+                    mock_load_json.assert_not_called()
+
+                # Late failure inside evaluate_policy AFTER held-out episodes ran (e.g. telemetry
+                # export or standoff probe failing after on_consumed fired) MUST retain durable
+                # `.done` markers so a subsequent default invocation refuses to re-run!
+                ckpt_late = td_path / "ckpt_late.pt"
+                ckpt_late.write_bytes(b"checkpoint-LATE-weights")
+                late_expected = _default_eval_out_path(
+                    ckpt_late, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                def consume_then_fail(*_args, **kwargs):
+                    kwargs["on_consumed"](("overworld",))
+                    raise RuntimeError("standoff probe crashed after episodes")
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=consume_then_fail):
+                    with self.assertRaisesRegex(RuntimeError, "standoff probe crashed"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_late), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                self.assertFalse(late_expected.exists(), "late failure must not leave an empty reserved JSON placeholder")
+                for repeat_shard in ("overworld", "all"):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_late, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_late:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_late), "--shard", repeat_shard, "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_late.assert_not_called()
+                        mock_eval_late.assert_not_called()
+
+                # `_evaluate_batch` MUST invoke `on_consumed` immediately after ANY `pool.step` transition
+                # (including nonterminal steps!) — BEFORE transition validation (`np.isfinite`) or `telemetry_step`!
+                from sim.native_train.eval import _evaluate_batch
+                for done_flag in (0, 1):
+                    consumed_before_nan = []
+                    tiny_model = DstNativeV1ActorCritic(SMALL)
+                    with DstNativePool(num_envs=1) as real_shape_pool:
+                        s_obs, s_ids, s_masks = real_shape_pool.reset()
+                    nan_obs = s_obs.copy()
+                    nan_obs[0, 0] = np.nan
+                    fake_term_pool = Mock(
+                        scenarios=[SCENARIOS[1]],
+                        num_envs=1,
+                        priv_obs=None,
+                        outcomes=np.array([done_flag], np.uint8),
+                        step_damage=np.zeros(1, np.float32),
+                        step_charlie_hits=np.zeros(1, np.uint32),
+                        supports_masked_step=False,
+                    )
+                    fake_term_pool.reset.return_value = (s_obs, s_ids, s_masks)
+                    fake_term_pool.step.return_value = (
+                        nan_obs, s_ids, s_masks, np.array([1.0], np.float32), np.array([done_flag], np.uint8),
+                    )
+                    with self.assertRaisesRegex(ValueError, "non-finite validation transition"):
+                        _evaluate_batch(
+                            tiny_model, fake_term_pool, np.array([1_000_000], dtype=np.uint64), 4,
+                            None, 1, {"ticks_per_step": 2}, True,
+                            on_consumed=lambda: consumed_before_nan.append(True),
+                        )
+                    self.assertEqual(
+                        consumed_before_nan, [True],
+                        f"on_consumed must fire immediately after pool.step (done={done_flag}) before validation/telemetry",
+                    )
+
+                # If `pool.step()` itself throws partway through (e.g. MultiScenarioPool advanced
+                # component pool 0 then component pool 1 raised), `_evaluate_batch` MUST still fire
+                # `on_consumed` before re-raising so cleanup cannot release the consumed shard!
+                consumed_on_step_err = []
+                tiny_err_model = DstNativeV1ActorCritic(SMALL)
+                with DstNativePool(num_envs=1) as err_shape_pool:
+                    e_obs, e_ids, e_masks = err_shape_pool.reset()
+                err_step_pool = Mock(
+                    scenarios=[SCENARIOS[1]],
+                    num_envs=1,
+                    priv_obs=None,
+                    outcomes=np.array([0], np.uint8),
+                    step_damage=np.zeros(1, np.float32),
+                    step_charlie_hits=np.zeros(1, np.uint32),
+                    supports_masked_step=False,
+                )
+                err_step_pool.reset.return_value = (e_obs, e_ids, e_masks)
+                err_step_pool.step.side_effect = RuntimeError("component pool 1 crashed mid-step")
+                with self.assertRaisesRegex(RuntimeError, "component pool 1 crashed"):
+                    _evaluate_batch(
+                        tiny_err_model, err_step_pool, np.array([1_000_000], dtype=np.uint64), 4,
+                        None, 1, {"ticks_per_step": 2}, True,
+                        on_consumed=lambda: consumed_on_step_err.append(True),
+                    )
+                self.assertEqual(
+                    consumed_on_step_err, [True],
+                    "on_consumed must fire even if pool.step raises partway through a multi-pool step",
+                )
+
+                # Two overlapping explicit `--out` runs for a fresh checkpoint/bank MUST atomically
+                # assign `locked_test_one_shot=True` to ONLY the first claimer and `locked_test_rerun=True`
+                # to the concurrent second run!
+                ckpt_two_exp = td_path / "ckpt_two_exp.pt"
+                ckpt_two_exp.write_bytes(b"checkpoint-TWO-EXP-weights")
+                exp1_out = td_path / "exp_concurrent_1.json"
+                exp2_out = td_path / "exp_concurrent_2.json"
+
+                def run_second_explicit_inside_first(*_args, **_kwargs):
+                    with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                         patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                         patch("builtins.print"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_two_exp), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--out", str(exp2_out),
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    return locked_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=run_second_explicit_inside_first), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_two_exp), "--shard", "overworld", "--stage", "full", "--real-lua",
+                        "--out", str(exp1_out),
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                exp1_json = json.loads(exp1_out.read_text(encoding="utf-8"))
+                exp2_json = json.loads(exp2_out.read_text(encoding="utf-8"))
+                self.assertIs(exp1_json["locked_test_one_shot"], True)
+                self.assertIs(exp1_json["locked_test_rerun"], False)
+                self.assertIs(exp2_json["locked_test_one_shot"], False)
+                self.assertIs(exp2_json["locked_test_rerun"], True)
+
+                # Explicit `--out` reruns on an already-consumed checkpoint/bank MUST set
+                # locked_test_rerun=True, locked_test_one_shot=False, and NEVER format as ONE-SHOT LOCKED TEST!
+                rerun_out = td_path / "authorized_rerun.json"
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("builtins.print") as mock_rerun_print:
+                    eval_main([
+                        "--checkpoint", str(ckpt_a), "--shard", "overworld", "--stage", "full", "--real-lua",
+                        "--out", str(rerun_out),
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                rerun_json = json.loads(rerun_out.read_text(encoding="utf-8"))
+                self.assertIs(rerun_json["locked_test"], True)
+                self.assertIs(rerun_json["locked_test_rerun"], True)
+                self.assertIs(rerun_json["locked_test_one_shot"], False)
+                rerun_text = format_behavior_runner_report(rerun_json)
+                self.assertIn("LOCKED TEST (AUTHORIZED RERUN)", rerun_text)
+                self.assertNotIn("ONE-SHOT LOCKED TEST", rerun_text)
+                # First-ever default locked evaluation report (`ow_expected`) must remain ONE-SHOT LOCKED TEST!
+                first_json = json.loads(ow_expected.read_text(encoding="utf-8"))
+                self.assertIs(first_json["locked_test_rerun"], False)
+                self.assertIs(first_json["locked_test_one_shot"], True)
+                self.assertIn("ONE-SHOT LOCKED TEST", format_behavior_runner_report(first_json))
+
+                # If `_mark_locked_shards_consumed` fails (e.g. ENOSPC/inodes) AFTER episodes ran,
+                # cleanup MUST retain this run's already-allocated `.lock` reservation so default
+                # invocations remain blocked once storage recovers!
+                ckpt_enospc = td_path / "ckpt_enospc.pt"
+                ckpt_enospc.write_bytes(b"checkpoint-ENOSPC-weights")
+                enospc_expected = _default_eval_out_path(
+                    ckpt_enospc, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                def trigger_consumed_callback(*_args, **kwargs):
+                    kwargs["on_consumed"](("overworld",))
+                    return locked_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=trigger_consumed_callback), \
+                     patch("sim.native_train.eval._mark_locked_shards_consumed", side_effect=OSError("ENOSPC writing .done")):
+                    with self.assertRaisesRegex(OSError, "ENOSPC writing .done"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_enospc), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                self.assertFalse(enospc_expected.exists(), "unwritten reserved JSON must still be cleaned up")
+                for repeat_shard in ("overworld", "all"):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_en, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_en:
+                        with self.assertRaises(FileExistsError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_enospc), "--shard", repeat_shard, "--stage", "full", "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_en.assert_not_called()
+                        mock_eval_en.assert_not_called()
+
+                # Explicit `--out` locked evaluation MUST advertise an in-progress reservation so a
+                # concurrent default invocation started before episode completion fails with FileExistsError!
+                ckpt_exp_conc = td_path / "ckpt_exp_conc.pt"
+                ckpt_exp_conc.write_bytes(b"checkpoint-EXPCONC-weights")
+
+                def assert_default_blocked_during_explicit(*_args, **_kwargs):
+                    for conc_shard in ("overworld", "all"):
+                        with patch("sim.native_train.eval.load_checkpoint") as mock_load_ec, \
+                             patch("sim.native_train.eval.evaluate_policy") as mock_eval_ec:
+                            with self.assertRaises(FileExistsError):
+                                eval_main([
+                                    "--checkpoint", str(ckpt_exp_conc), "--shard", conc_shard, "--stage", "full", "--real-lua",
+                                    "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                                ])
+                            mock_load_ec.assert_not_called()
+                            mock_eval_ec.assert_not_called()
+                    return locked_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=assert_default_blocked_during_explicit), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_exp_conc), "--shard", "overworld", "--stage", "full", "--real-lua",
+                        "--out", str(td_path / "explicit_concurrent.json"),
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+
+                # Direct programmatic evaluate_policy() with allow_locked_test_eval=True MUST fail closed
+                # without the one-shot reservation lifecycle from sim.native_train.eval.main!
+                from sim.native_train.eval import evaluate_policy as real_evaluate_policy
+                tiny_direct_model = DstNativeV1ActorCritic(SMALL)
+                with self.assertRaisesRegex(PermissionError, "one-shot reservation lifecycle"):
+                    real_evaluate_policy(
+                        tiny_direct_model,
+                        shard="overworld",
+                        episodes_per_scenario=1,
+                        real_lua=True,
+                        pool_options={
+                            "scenario_mix": ["ow_s1_spider_zero_hit"],
+                            "allow_locked_test_eval": True,
+                            "arena_bank_path": str(test_bin),
+                        },
+                    )
+
+                # Explicit `--out` targeting the exact canonical default report path while a default run
+                # holds its `.lock` MUST be rejected rather than colliding with or losing the report!
+                ckpt_canon_race = td_path / "ckpt_canon_race.pt"
+                ckpt_canon_race.write_bytes(b"checkpoint-CANON-RACE-weights")
+                canon_race_expected = _default_eval_out_path(
+                    ckpt_canon_race, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                def explicit_same_canonical_during_default(*_args, **_kwargs):
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_cr, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_cr:
+                        with self.assertRaises(PermissionError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_canon_race), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(canon_race_expected),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_cr.assert_not_called()
+                        mock_eval_cr.assert_not_called()
+                    return locked_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=explicit_same_canonical_during_default), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_canon_race), "--shard", "overworld", "--stage", "full", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                self.assertTrue(canon_race_expected.exists())
+
+                # Reusing a `--telemetry-dir` that already contains a deterministic output file for any
+                # scheduled scenario/seed MUST fail fast in preflight BEFORE reserving or consuming shards!
+                from sim.native_train.replay_io import default_telemetry_suffix
+                reused_tel = td_path / "reused_telemetry"
+                reused_tel.mkdir()
+                (reused_tel / f"ow_s1_spider_zero_hit-1000000{default_telemetry_suffix()}").write_text("existing\n", encoding="utf-8")
+                ckpt_tel = td_path / "ckpt_tel.pt"
+                ckpt_tel.write_bytes(b"checkpoint-TEL-weights")
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_tel, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_tel, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_tel:
+                    with self.assertRaisesRegex(FileExistsError, "Telemetry destination.*already exists"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_tel), "--shard", "overworld",
+                            "--episodes-per-scenario", "1", "--telemetry-dir", str(reused_tel), "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(test_bin),
+                                "scenario_mix": ["ow_s1_spider_zero_hit"],
+                            }),
+                        ])
+                    mock_res_tel.assert_not_called()
+                    mock_load_tel.assert_not_called()
+                    mock_eval_tel.assert_not_called()
+
+                # If an external writer atomically replaces canonical_out_path while a default run
+                # SUCCEEDS, default publication MUST fail rather than overwriting the replaced report,
+                # AND another run with a DIFFERENT checkpoint passing `--out <locked_canonical_report>`
+                # MUST be rejected while the lock is active!
+                ckpt_pub_race = td_path / "ckpt_pub_race.pt"
+                ckpt_pub_race.write_bytes(b"checkpoint-PUB-RACE-weights")
+                ckpt_other = td_path / "ckpt_other.pt"
+                ckpt_other.write_bytes(b"checkpoint-OTHER-weights")
+                pub_race_expected = _default_eval_out_path(
+                    ckpt_pub_race, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                def external_replace_and_other_ckpt_collide(*_args, **_kwargs):
+                    # First prove another checkpoint targeting pub_race_expected via --out is rejected!
+                    with patch("sim.native_train.eval.load_checkpoint") as mock_load_oc, \
+                         patch("sim.native_train.eval.evaluate_policy") as mock_eval_oc:
+                        with self.assertRaises(PermissionError):
+                            eval_main([
+                                "--checkpoint", str(ckpt_other), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(pub_race_expected),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                        mock_load_oc.assert_not_called()
+                        mock_eval_oc.assert_not_called()
+                    # Then simulate an external writer atomically replacing pub_race_expected directly!
+                    from sim.native_train.eval import write_report as real_write_report
+                    real_write_report({"external_winner": True}, pub_race_expected, overwrite=True)
+                    return locked_rep
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=external_replace_and_other_ckpt_collide):
+                    with self.assertRaisesRegex(FileExistsError, "placeholder was replaced"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_pub_race), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                self.assertEqual(
+                    json.loads(pub_race_expected.read_text(encoding="utf-8")),
+                    {"external_winner": True},
+                    "default locked publication must never overwrite a placeholder replaced by another writer",
+                )
+
+                # If an external writer atomically replaces canonical_out_path while a default run fails,
+                # the failing run's cleanup MUST NOT delete the replaced report (dev/inode check)!
+                ckpt_ext_rep = td_path / "ckpt_ext_rep.pt"
+                ckpt_ext_rep.write_bytes(b"checkpoint-EXT-REP-weights")
+                ext_expected = _default_eval_out_path(
+                    ckpt_ext_rep, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                def replace_then_crash(*_args, **_kwargs):
+                    from sim.native_train.eval import write_report as real_write_report
+                    real_write_report({"external": True}, ext_expected, overwrite=True)
+                    raise RuntimeError("default run crashed after external atomic replace")
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=replace_then_crash):
+                    with self.assertRaisesRegex(RuntimeError, "external atomic replace"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_ext_rep), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                self.assertTrue(ext_expected.exists(), "failing default run must never unlink another writer's atomically replaced report")
+                self.assertEqual(json.loads(ext_expected.read_text(encoding="utf-8")), {"external": True})
+
+                # DSTCA001 shard/archetype coverage preflight: an archetype-0-only locked surface bank
+                # with `scenario_mix=["ow_s1_spider_zero_hit", "ow_s1_beefalo"]` and `--max-lanes 1`,
+                # or a surface-only bank with `--shard all --stage full`, MUST fail fast BEFORE
+                # reserving or consuming any held-out shard!
+                arch0_only_test = td_path / "arch0_only" / "test.bin"
+                arch0_only_test.parent.mkdir()
+                arch0_only_test.write_bytes(_make_dstca001(2, {0: [0]}))
+                surface_only_test = td_path / "surface_only" / "test.bin"
+                surface_only_test.parent.mkdir()
+                surface_only_test.write_bytes(_make_dstca001(2, {0: list(range(0, 9))}))
+                ckpt_cov = td_path / "ckpt_cov.pt"
+                ckpt_cov.write_bytes(b"checkpoint-COV-weights")
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_cov, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_cov, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_cov:
+                    with self.assertRaisesRegex(ValueError, "no matching overworld arenas for 'ow_s1_beefalo'"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "overworld",
+                            "--episodes-per-scenario", "1", "--max-lanes", "1", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(arch0_only_test),
+                                "scenario_mix": ["ow_s1_spider_zero_hit", "ow_s1_beefalo"],
+                            }),
+                        ])
+                    with self.assertRaisesRegex(ValueError, "no matching caves arenas"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "all", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--max-lanes", "4", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(surface_only_test),
+                            }),
+                        ])
+                    mock_res_cov.assert_not_called()
+                    mock_load_cov.assert_not_called()
+                    mock_eval_cov.assert_not_called()
+
+                # Full DSTCA001 item geometry & player-anchor preflight across BOTH shards:
+                # valid Overworld arenas paired with an invalid Caves spawn coordinate, mob-only
+                # spawn (no clear player anchor), or obstacle overlapping the Caves player spawn
+                # MUST fail fast BEFORE reserving or consuming Overworld!
+                bad_caves_spawn_test = td_path / "bad_caves_spawn" / "test.bin"
+                bad_caves_spawn_test.parent.mkdir()
+                bad_caves_spawn_test.write_bytes(_make_dstca001(2, caves_spawn=(99.0, 0.0, 1.0, 0)))
+                no_anchor_caves_test = td_path / "no_anchor_caves" / "test.bin"
+                no_anchor_caves_test.parent.mkdir()
+                no_anchor_caves_test.write_bytes(_make_dstca001(2, caves_spawn=(0.0, 0.0, 1.0, 1)))
+                blocked_anchor_caves_test = td_path / "blocked_anchor_caves" / "test.bin"
+                blocked_anchor_caves_test.parent.mkdir()
+                blocked_anchor_caves_test.write_bytes(_make_dstca001(2, caves_obstacle=(0.0, 0.0, 1.0)))
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_geom, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_geom, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_geom:
+                    with self.assertRaisesRegex(ValueError, "invalid DSTCA001 spawn geometry"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "all", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--max-lanes", "4", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(bad_caves_spawn_test),
+                            }),
+                        ])
+                    with self.assertRaisesRegex(ValueError, "no clear player anchor"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "all", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--max-lanes", "4", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(no_anchor_caves_test),
+                            }),
+                        ])
+                    with self.assertRaisesRegex(ValueError, "no clear player anchor"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "all", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--max-lanes", "4", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(blocked_anchor_caves_test),
+                            }),
+                        ])
+                    mock_res_geom.assert_not_called()
+                    mock_load_geom.assert_not_called()
+                    mock_eval_geom.assert_not_called()
+
+                # Narrow-corridor Caves bank preflight (native Rust `dst_validate_arena_bank`):
+                # valid Overworld arenas paired with 5u-wide Caves corridors (where a 5u dropperweb
+                # blocks every detour for `cv_s2_dropperweb_avoid`) MUST fail fast in preflight on
+                # `--shard all --stage full --max-lanes 4` BEFORE reserving or consuming Overworld!
+                narrow_caves_test = td_path / "narrow_caves" / "test.bin"
+                narrow_caves_test.parent.mkdir()
+                narrow_caves_test.write_bytes(_make_dstca001(2, caves_passable_rows=range(30, 35)))
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_nar, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_nar, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_nar:
+                    with self.assertRaisesRegex(ValueError, "dropperweb avoidance constraints"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "all", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--max-lanes", "4", "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(narrow_caves_test),
+                            }),
+                        ])
+                    mock_res_nar.assert_not_called()
+                    mock_load_nar.assert_not_called()
+                    mock_eval_nar.assert_not_called()
+
+                # Float32 parity for tangent obstacle clearance: sole anchor at (0.7, 0.0) beside
+                # obstacle at (0.0, 0.0, radius=0.2) passes Rust f32 `(0.7f32)^2 >= (0.2f32 + 0.5f32)^2`
+                # and MUST pass Python preflight (f64 would falsely reject it)!
+                f32_tangent_test = td_path / "f32_tangent" / "test.bin"
+                f32_tangent_test.parent.mkdir()
+                f32_tangent_test.write_bytes(
+                    _make_dstca001(2, caves_spawn=(0.7, 0.0, 1.0, 0), caves_obstacle=(0.0, 0.0, 0.2))
+                )
+                eval_mod._validate_dstca001_bank(
+                    f32_tangent_test,
+                    {"overworld": {"ow_s1_spider_zero_hit"}, "caves": {"cv_s1_bat_group"}},
+                    allow_locked=True,
+                )
+
+                # MultiScenarioPool atomic locked-seed validation: with two component pools where
+                # pool[1] has allow_locked_test_eval=True, invalid seeds [1_500_000, 42] MUST fail
+                # BEFORE dispatching pool[0] for both reset() and step(next_seeds=...), while masking
+                # off lane 1 on reset() MUST succeed!
+                from sim.native_train.env import MultiScenarioPool
+                with DstNativePool(num_envs=1) as _shape_p:
+                    _sh_obs, _sh_ids, _sh_masks = _shape_p.reset()
+                def _make_fake_comp_pool(locked: bool):
+                    p = Mock()
+                    p.num_envs = 1
+                    p.scenarios = (SCENARIOS[1],)
+                    p.priv_obs = None
+                    p.outcomes = np.zeros(1, np.uint8)
+                    p.step_damage = np.zeros(1, np.float32)
+                    p.step_charlie_hits = np.zeros(1, np.uint32)
+                    p.ticks_per_step = 2
+                    p.supports_masked_step = True
+                    p.supports_next_seeds = True
+                    p.allow_locked_test_eval = locked
+                    p.views = (_sh_obs.copy(), _sh_ids.copy(), _sh_masks.copy())
+                    p._rewards = np.zeros(1, np.float32)
+                    p._dones = np.zeros(1, np.uint8)
+                    p.reset.return_value = p.views
+                    p.step.return_value = (*p.views, p._rewards, p._dones)
+                    return p
+                mp_p0, mp_p1 = _make_fake_comp_pool(True), _make_fake_comp_pool(True)
+                mp_locked = MultiScenarioPool([mp_p0, mp_p1])
+                with self.assertRaisesRegex(ValueError, "held-out seeds >= 1_000_000"):
+                    mp_locked.reset(seeds=np.array([1_500_000, 42], dtype=np.uint64))
+                mp_p0.reset.assert_not_called()
+                mp_p1.reset.assert_not_called()
+                with self.assertRaisesRegex(ValueError, "held-out seeds >= 1_000_000"):
+                    mp_locked.step(
+                        np.zeros((2, 4), dtype=np.uint8),
+                        next_seeds=np.array([1_500_000, 42], dtype=np.uint64),
+                    )
+                mp_p0.step.assert_not_called()
+                mp_p1.step.assert_not_called()
+                # Masking off lane 1 on reset() MUST allow lane 0 to reset cleanly!
+                mp_locked.reset(
+                    env_mask=np.array([1, 0], dtype=np.uint8),
+                    seeds=np.array([1_500_000, 42], dtype=np.uint64),
+                )
+                mp_p0.reset.assert_called_once()
+                mp_p1.reset.assert_called_once()
+
+                # Telemetry directory writability & hard-link preflight: a telemetry path beneath a
+                # regular file, inside `_LOCKED_EVAL_DIR`, inside a read-only directory, on a filesystem
+                # lacking `os.link()` support, or containing a dangling symlink at the destination MUST
+                # fail fast BEFORE reserving or consuming any locked shard!
+                tel_blocker_file = td_path / "tel_blocker_file"
+                tel_blocker_file.write_text("not a dir\n", encoding="utf-8")
+                tel_nolink_dir = td_path / "tel_nolink_dir"
+                tel_nolink_dir.mkdir()
+                tel_dangling_dir = td_path / "tel_dangling_dir"
+                tel_dangling_dir.mkdir()
+                dangling_dest = tel_dangling_dir / f"ow_s1_spider_zero_hit-1000000{default_telemetry_suffix()}"
+                dangling_ok = _try_symlink(dangling_dest, td_path / "nonexistent_dangling_target") is not None
+                with patch("sim.native_train.eval._reserve_locked_report_paths") as mock_res_badtel, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_badtel, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_badtel:
+                    with self.assertRaises(OSError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--telemetry-dir", str(tel_blocker_file / "sub"), "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    with self.assertRaisesRegex(PermissionError, "reserved locked-evaluation directory"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full",
+                            "--episodes-per-scenario", "1", "--telemetry-dir", str(test_locked_dir / "tel"), "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    with patch("sim.native_train.eval.os.link", side_effect=OSError("hard links unsupported on exFAT")):
+                        with self.assertRaisesRegex(OSError, "hard links unsupported"):
+                            eval_main([
+                                "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full",
+                                "--episodes-per-scenario", "1", "--telemetry-dir", str(tel_nolink_dir), "--real-lua",
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                    if dangling_ok:
+                        with self.assertRaisesRegex(FileExistsError, "Telemetry destination.*already exists"):
+                            eval_main([
+                                "--checkpoint", str(ckpt_cov), "--shard", "overworld",
+                                "--episodes-per-scenario", "1", "--telemetry-dir", str(tel_dangling_dir), "--real-lua",
+                                "--pool-options", json.dumps({
+                                    "allow_locked_test_eval": True,
+                                    "arena_bank_path": str(test_bin),
+                                    "scenario_mix": ["ow_s1_spider_zero_hit"],
+                                }),
+                            ])
+                    if hasattr(os, "geteuid") and os.geteuid() != 0:
+                        ro_tel_dir = td_path / "readonly_tel_dir"
+                        ro_tel_dir.mkdir()
+                        ro_tel_dir.chmod(0o555)
+                        try:
+                            with self.assertRaises(PermissionError):
+                                eval_main([
+                                    "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full",
+                                    "--episodes-per-scenario", "1", "--telemetry-dir", str(ro_tel_dir), "--real-lua",
+                                    "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                                ])
+                        finally:
+                            ro_tel_dir.chmod(0o755)
+                    mock_res_badtel.assert_not_called()
+                    mock_load_badtel.assert_not_called()
+                    mock_eval_badtel.assert_not_called()
+
+                # Explicit `--out` destination preflight: an existing directory, a path under a
+                # regular file, or an unwritable parent directory MUST fail fast BEFORE reserving
+                # or consuming any locked shard!
+                existing_out_dir = td_path / "existing_dir_as_out"
+                existing_out_dir.mkdir()
+                blocker_file = td_path / "not_a_dir_file"
+                blocker_file.write_text("file\n", encoding="utf-8")
+                with patch("sim.native_train.eval._try_claim_oneshot_markers") as mock_claim_badout, \
+                     patch("sim.native_train.eval._reserve_explicit_inflight_paths") as mock_inf_badout, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_badout, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_badout:
+                    with self.assertRaises(IsADirectoryError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--out", str(existing_out_dir),
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    with self.assertRaises(OSError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--out", str(blocker_file / "report.json"),
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    if hasattr(os, "geteuid") and os.geteuid() != 0:
+                        ro_dir = td_path / "readonly_out_dir"
+                        ro_dir.mkdir()
+                        ro_dir.chmod(0o555)
+                        try:
+                            with self.assertRaises(PermissionError):
+                                eval_main([
+                                    "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                    "--out", str(ro_dir / "report.json"),
+                                    "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                                ])
+                        finally:
+                            ro_dir.chmod(0o755)
+                    mock_claim_badout.assert_not_called()
+                    mock_inf_badout.assert_not_called()
+                    mock_load_badout.assert_not_called()
+                    mock_eval_badout.assert_not_called()
+
+                # Fail closed when reserved placeholder ownership cannot be established: if the
+                # placeholder disappears right after reservation (or a mock skips recording its fd id),
+                # eval_main MUST roll back `.lock`/`.oneshot` reservations and fail before load_checkpoint!
+                ckpt_noid = td_path / "ckpt_noid.pt"
+                ckpt_noid.write_bytes(b"checkpoint-NOID-weights")
+                noid_expected = _default_eval_out_path(
+                    ckpt_noid, "overworld",
+                    {"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}, True,
+                )
+
+                def reserve_then_vanish(path, eff_shard, ckpt_id, bank_id):
+                    created = real_reserve(path, eff_shard, ckpt_id, bank_id)
+                    eval_mod._RESERVED_PLACEHOLDER_IDS.pop(Path(path).resolve(), None)
+                    Path(path).unlink(missing_ok=True)
+                    return created
+
+                with patch("sim.native_train.eval._reserve_locked_report_paths", side_effect=reserve_then_vanish), \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_noid, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_noid:
+                    with self.assertRaises(FileNotFoundError):
+                        eval_main([
+                            "--checkpoint", str(ckpt_noid), "--shard", "overworld", "--stage", "full", "--real-lua",
+                            "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                        ])
+                    mock_load_noid.assert_not_called()
+                    mock_eval_noid.assert_not_called()
+                # Reservations rolled back cleanly so a real run for ckpt_noid is not wedged!
+                self.assertFalse(noid_expected.exists())
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_noid), "--shard", "overworld", "--stage", "full", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                self.assertTrue(noid_expected.exists())
+
+                # Windows `_locked_eval_mutex` retry filter: transient lock contention (EDEADLK)
+                # retries and succeeds, while permanent errors (EINVAL / lseek OSError) propagate
+                # immediately without hanging!
+                import errno as _errno
+                from types import SimpleNamespace as _NS
+                win_lock_dir = td_path / "win_lock_test"
+                attempts_transient = {"n": 0}
+
+                def _locking_transient(_fd, mode, _nbytes):
+                    if mode == 1:
+                        attempts_transient["n"] += 1
+                        if attempts_transient["n"] == 1:
+                            raise OSError(_errno.EDEADLK, "Resource deadlock avoided")
+
+                fake_msvcrt_ok = _NS(LK_LOCK=1, LK_UNLCK=0, locking=_locking_transient)
+                with patch.object(eval_mod, "fcntl", None), patch.object(eval_mod, "msvcrt", fake_msvcrt_ok):
+                    with eval_mod._locked_eval_mutex(win_lock_dir, "win11111111", "bank11111111"):
+                        pass
+                self.assertEqual(attempts_transient["n"], 2, "transient Windows lock contention must retry once and succeed")
+
+                attempts_perm = {"n": 0}
+
+                def _locking_permanent(_fd, mode, _nbytes):
+                    if mode == 1:
+                        attempts_perm["n"] += 1
+                        raise OSError(_errno.EINVAL, "byte-range locking unsupported")
+
+                fake_msvcrt_bad = _NS(LK_LOCK=1, LK_UNLCK=0, locking=_locking_permanent)
+                with patch.object(eval_mod, "fcntl", None), patch.object(eval_mod, "msvcrt", fake_msvcrt_bad):
+                    with self.assertRaises(OSError):
+                        with eval_mod._locked_eval_mutex(win_lock_dir, "win22222222", "bank22222222"):
+                            pass
+                self.assertEqual(attempts_perm["n"], 1, "permanent Windows locking error must fail immediately without retrying")
+
+                # Tilde-prefixed `--telemetry-dir` and `--out` MUST expand once and pass the exact
+                # expanded destinations to both preflight AND publication (never writing to literal `~/`).
+                ckpt_tilde = td_path / "ckpt_tilde.pt"
+                ckpt_tilde.write_bytes(b"checkpoint-TILDE-weights")
+                seen_tel_dirs = []
+
+                def _capture_tilde_eval(*_args, **kwargs):
+                    seen_tel_dirs.append(kwargs.get("telemetry_dir"))
+                    return locked_rep
+
+                with patch.dict(os.environ, {"HOME": str(td_path)}), \
+                     patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", side_effect=_capture_tilde_eval), \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_tilde), "--shard", "overworld", "--stage", "full",
+                        "--episodes-per-scenario", "1",
+                        "--telemetry-dir", "~/tilde_tel_runs",
+                        "--out", "~/tilde_report.json",
+                        "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                self.assertEqual(seen_tel_dirs, [td_path / "tilde_tel_runs"])
+                self.assertTrue((td_path / "tilde_report.json").is_file())
+                self.assertFalse((td_path / "~").exists(), "tilde destinations must never create a literal '~' directory")
+
+                # Symlink inside `_LOCKED_EVAL_DIR` pointing outside MUST still be rejected with
+                # PermissionError (since `write_report` calls `os.replace` on the symlink pathname inside
+                # `_LOCKED_EVAL_DIR`!), and any final-component symlink for `--out` MUST be rejected
+                # before reserving/consuming a locked shard!
+                test_locked_dir.mkdir(parents=True, exist_ok=True)
+                outside_target = td_path / "outside_symlink_target.json"
+                locked_escape_link = _try_symlink(test_locked_dir / "escape_link.json", outside_target)
+                outside_link = _try_symlink(td_path / "outside_report_link.json", outside_target)
+                with patch("sim.native_train.eval._try_claim_oneshot_markers") as mock_claim_sym, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_sym, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_sym:
+                    if locked_escape_link is not None:
+                        with self.assertRaisesRegex(PermissionError, "reserved locked-evaluation directory"):
+                            eval_main([
+                                "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(locked_escape_link),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                    if outside_link is not None:
+                        with self.assertRaisesRegex(ValueError, "symlink"):
+                            eval_main([
+                                "--checkpoint", str(ckpt_cov), "--shard", "overworld", "--stage", "full", "--real-lua",
+                                "--out", str(outside_link),
+                                "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                            ])
+                    mock_claim_sym.assert_not_called()
+                    mock_load_sym.assert_not_called()
+                    mock_eval_sym.assert_not_called()
+
+                # Explicit `--out` colliding with any planned episode telemetry file MUST fail fast in
+                # preflight BEFORE reserving or consuming any locked shard!
+                collide_tel_dir = td_path / "collide_tel_runs"
+                planned_tel_file = collide_tel_dir / f"ow_s1_spider_zero_hit-1000000{default_telemetry_suffix()}"
+                with patch("sim.native_train.eval._try_claim_oneshot_markers") as mock_claim_col, \
+                     patch("sim.native_train.eval.load_checkpoint") as mock_load_col, \
+                     patch("sim.native_train.eval.evaluate_policy") as mock_eval_col:
+                    with self.assertRaisesRegex(ValueError, "collides with planned episode telemetry"):
+                        eval_main([
+                            "--checkpoint", str(ckpt_cov), "--shard", "overworld",
+                            "--episodes-per-scenario", "1",
+                            "--telemetry-dir", str(collide_tel_dir),
+                            "--out", str(planned_tel_file),
+                            "--real-lua",
+                            "--pool-options", json.dumps({
+                                "allow_locked_test_eval": True,
+                                "arena_bank_path": str(test_bin),
+                                "scenario_mix": ["ow_s1_spider_zero_hit"],
+                            }),
+                        ])
+                    mock_claim_col.assert_not_called()
+                    mock_load_col.assert_not_called()
+                    mock_eval_col.assert_not_called()
+
+                # Post-write pathname identity verification: if another writer replaces the canonical
+                # pathname AFTER `os.open` (during `os.write`), `write_report` MUST detect the inode
+                # swap via `os.lstat` and raise FileExistsError instead of silently losing the report!
+                from sim.native_train.eval import write_report as real_write_report
+                midwrite_target = td_path / "midwrite_canonical.json"
+                midwrite_target.write_text("", encoding="utf-8")
+                mid_st = midwrite_target.stat()
+                mid_id = (mid_st.st_dev, mid_st.st_ino)
+                real_os_write = os.write
+                swapped = {"done": False}
+
+                def _swap_during_write(fd, data):
+                    n = real_os_write(fd, data)
+                    if not swapped["done"]:
+                        swapped["done"] = True
+                        real_write_report({"external_midwrite": True}, midwrite_target, overwrite=True)
+                    return n
+
+                with patch("sim.native_train.eval.os.write", side_effect=_swap_during_write):
+                    with self.assertRaisesRegex(FileExistsError, "replaced by another writer during write"):
+                        real_write_report(
+                            {"ours": True},
+                            midwrite_target,
+                            overwrite=True,
+                            expected_placeholder_id=mid_id,
+                        )
+                self.assertEqual(
+                    json.loads(midwrite_target.read_text(encoding="utf-8")),
+                    {"external_midwrite": True},
+                )
+
+                # Fail closed when `dst_validate_arena_bank` is missing from a stale `libdst_rl` binary!
+                from sim.native_train import env as env_mod
+                dummy_cfg = PoolConfig(1, SCENARIOS[1], 1_000_000, True, {"arena_bank_path": str(test_bin)})
+
+                class _StaleLib:
+                    pass
+
+                with patch.object(env_mod.ct, "CDLL", return_value=_StaleLib()), \
+                     patch.object(env_mod, "_bind"):
+                    with self.assertRaisesRegex(RuntimeError, "requires dst_validate_arena_bank"):
+                        env_mod.validate_arena_bank_native(dummy_cfg)
+
+                # Concurrent default reservation + explicit `--out` completion + default failure/rollback
+                # MUST preserve the explicit run's durable `.done` marker so a subsequent default run
+                # still fails with FileExistsError!
+                conc_dir = td_path / "conc_locks"
+                conc_out = conc_dir / "overworld_conc11111111_bank22222222.json"
+                default_res = eval_mod._reserve_locked_report_paths(conc_out, "overworld", "conc11111111", "bank22222222")
+                eval_mod._record_locked_shard_locks(conc_out, "overworld", "conc11111111", "bank22222222")
+                for path in reversed(default_res):
+                    path.unlink(missing_ok=True)
+                with self.assertRaises(FileExistsError):
+                    eval_mod._reserve_locked_report_paths(conc_out, "overworld", "conc11111111", "bank22222222")
+                with self.assertRaises(FileExistsError):
+                    eval_mod._reserve_locked_report_paths(
+                        conc_dir / "all_conc11111111_bank22222222.json", "all", "conc11111111", "bank22222222"
+                    )
+
+                with patch("sim.native_train.eval.load_checkpoint", return_value=(object(), {"steps": 1})), \
+                     patch("sim.native_train.eval.evaluate_policy", return_value=locked_rep), \
+                     patch("sim.native_train.eval.write_report") as mock_write, \
+                     patch("builtins.print"):
+                    eval_main([
+                        "--checkpoint", str(ckpt_b), "--shard", "caves", "--stage", "full", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(test_bin)}),
+                    ])
+                    self.assertEqual(mock_write.call_args.args[1], cv_expected)
+                    self.assertNotEqual(ow_expected, cv_expected)
+
+                    # With allow_locked_test_eval=True but train.bin (not a locked bank), default --out stays validation.json!
+                    eval_main([
+                        "--checkpoint", str(ckpt_a), "--stage", "full", "--real-lua",
+                        "--pool-options", json.dumps({"allow_locked_test_eval": True, "arena_bank_path": str(train_bin)}),
+                    ])
+                    self.assertEqual(mock_write.call_args.args[1], Path(".local/native_train/validation.json"))
+
+                    eval_main(["--checkpoint", str(ckpt_a)])
+                    self.assertEqual(mock_write.call_args.args[1], Path(".local/native_train/validation.json"))
+              finally:
+                os.chdir(orig_cwd)
+
+            # Direct write_report(overwrite=False) refuses to clobber existing locked test evidence!
+            from sim.native_train.eval import write_report
+            existing_locked = td_path / "existing_locked.json"
+            write_report(locked_rep, existing_locked, overwrite=False)
+            with self.assertRaises(FileExistsError):
+                write_report(locked_rep, existing_locked, overwrite=False)
 
 
 if __name__ == "__main__":

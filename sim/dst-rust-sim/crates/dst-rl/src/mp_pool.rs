@@ -470,6 +470,7 @@ pub struct MpSimPool {
     workers: Vec<Child>,
     pollfds: Vec<libc::pollfd>,
     sequence: u32,
+    allow_locked_test_eval: bool,
 }
 
 impl MpSimPool {
@@ -485,6 +486,7 @@ impl MpSimPool {
             workers: Vec::new(),
             pollfds: Vec::new(),
             sequence: 1,
+            allow_locked_test_eval: options.allow_locked_test_eval == Some(true),
         }
     }
 
@@ -506,6 +508,7 @@ impl MpSimPool {
             workers: Vec::with_capacity(count),
             pollfds: Vec::with_capacity(count),
             sequence: 1,
+            allow_locked_test_eval: options.allow_locked_test_eval == Some(true),
         };
         for i in 0..count {
             let child = Command::new(&exe)
@@ -577,6 +580,26 @@ impl MpSimPool {
         (addr, addr + self.map.len)
     }
 
+    fn validate_locked_seeds(
+        &self,
+        seeds: Option<&[u64]>,
+        mask: Option<&[u8]>,
+    ) -> Result<(), RlError> {
+        if !self.allow_locked_test_eval {
+            return Ok(());
+        }
+        if let Some(s) = seeds {
+            for (i, &seed) in s.iter().enumerate() {
+                if mask.is_none_or(|m| m[i] != 0) && seed < 1_000_000 {
+                    return Err(RlError::Pool(
+                        "locked test evaluation requires held-out seeds >= 1_000_000".into(),
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
     pub fn reset(&mut self, mask: Option<&[u8]>, seeds: Option<&[u64]>) -> Result<(), RlError> {
         let n = self.num_envs();
         if mask.is_some_and(|m| m.len() != n || m.iter().any(|&x| x > 1))
@@ -584,6 +607,9 @@ impl MpSimPool {
         {
             return Err(RlError::Pool("invalid reset mask or seeds".into()));
         }
+        // Validate held-out seeds in the coordinator before dispatching any worker command
+        // so rejected seeds cannot crash worker processes or poison the pool.
+        self.validate_locked_seeds(seeds, mask)?;
         let dst = self.map.inputs(&self.layout.reset_mask);
         if let Some(m) = mask {
             dst.copy_from_slice(m);
@@ -615,6 +641,7 @@ impl MpSimPool {
         {
             return Err(RlError::Pool("step buffer length or mask mismatch".into()));
         }
+        self.validate_locked_seeds(next_seeds, active_mask)?;
         let (masks, _) = self.mask_flat().as_chunks::<NATIVE_V1_FLAT_MASK_DIM>();
         for (i, (&a, mask)) in actions.iter().zip(masks).enumerate() {
             if active_mask.is_some_and(|m| m[i] == 0) {

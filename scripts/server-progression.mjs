@@ -16,6 +16,25 @@ export { listPairedCheckpoints, readProgressionState, resolvePairedCheckpoint };
 const terminal = new Set(['succeeded', 'failed', 'cancelled']);
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 
+function hasActiveClientControl(before) {
+  const local = before?.observation?.local_control ?? before?.local_control;
+  return Boolean(
+    before?.active_action
+    || before?.active_task
+    || before?.active_play
+    || before?.autonomy?.keep_defense
+    || before?.autonomy?.owner_id
+    || before?.native_rl_mode?.active
+    || before?.native_rl_mode?.ambush_armed
+    || local?.armed
+    || local?.owner_id
+    || local?.encounter?.active
+    || local?.passage?.defense_owns_movement
+    || before?.observation?.native_rl?.active
+    || before?.observation?.native_rl?.ambush_armed,
+  );
+}
+
 async function evidence(path, value) {
   const handle = await open(path, 'wx', 0o600);
   try { await handle.writeFile(JSON.stringify(value, null, 2) + '\n'); await handle.sync(); }
@@ -137,10 +156,24 @@ async function executePairedProgressionOperation(server, request, { client: supp
     const checkpoint = await resolvePairedCheckpoint(server.storageRoot, request);
     let before = null;
     if (client) {
-      before = await call('dst_observe', { raw: true }).catch(() => call('dst_observe'));
-      if (before.active_action || before.active_task || before.active_play
-        || before.observation?.local_control?.encounter?.active || before.observation?.combat_rl?.active || before.observation?.rl_policy?.active) {
-        await action('dst_stop');
+      before = await call('dst_observe', { raw: true });
+      const ownedWorldIds = new Set(
+        [checkpoint.shards?.Master?.world_id, checkpoint.shards?.Caves?.world_id].filter(Boolean),
+      );
+      const observedWorldId = before.observation?.world?.id ?? null;
+      const inGameOrGhost = Boolean(before.connected && ['in_game', 'ghost'].includes(before.lifecycle));
+      if (inGameOrGhost) {
+        if (ownedWorldIds.size === 0 || !observedWorldId || !ownedWorldIds.has(observedWorldId)) {
+          throw new Error(`Observed client world ${observedWorldId ?? 'unknown'} does not belong to the selected paired checkpoint.`);
+        }
+        if (hasActiveClientControl(before)) {
+          if (!before.session) {
+            throw new Error('Observed client session is required before stopping owned world control.');
+          }
+          await action('dst_stop', { expected_session: before.session });
+        }
+      } else if (hasActiveClientControl(before)) {
+        throw new Error('Active bridge automation, startup, or client encounter owns the client outside a verified connected owned world; reconcile or stop it explicitly before rollback.');
       }
     }
     archive = join(server.storageRoot, 'rollback-evidence', request.id);
@@ -235,9 +268,11 @@ async function executeProgressionOperation(server, request, { client: suppliedCl
     const available = await server.request({ op: 'snapshots' });
     const checkpoint = available.snapshots.find(item => item.snapshot_id === request.snapshot_id);
     if (available.world_id !== request.world_id || !checkpoint) throw new Error('The selected world and snapshot are no longer available.');
-    const before = await call('dst_observe', { raw: true }).catch(() => call('dst_observe'));
+    const before = await call('dst_observe', { raw: true });
     if (!before.connected || !before.session || !['in_game', 'ghost'].includes(before.lifecycle) || !before.observation?.player?.prefab || before.observation.world?.id !== request.world_id) throw new Error('Progression rollback needs an observed existing survivor in the selected world to verify restoration.');
-    if (before.active_action || before.active_task || before.active_play || before.observation.local_control?.encounter?.active) await action('dst_stop');
+    if (hasActiveClientControl(before)) {
+      await action('dst_stop', { expected_session: before.session });
+    }
     archive = join(server.storageRoot, 'rollback-evidence', request.id);
     await mkdir(archive, { recursive: true, mode: 0o700 });
     await evidence(join(archive, 'before.json'), { at: new Date().toISOString(), request, checkpoint, client: before });

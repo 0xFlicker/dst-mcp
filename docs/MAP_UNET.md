@@ -22,20 +22,24 @@ Trained checkpoints and generated maps stay in ignored `.local/`. `npm run map:*
 
 ### 1. Python Environment & Client Mod
 
-Both serving (`npm run map:serve`) and training require Python 3.10+ with `torch` and `numpy` in `.local/venv` (or `DST_MAP_PYTHON`). Reinstall the client mod (`Adapter 0.29.0+` includes the full v3 HUD Map Oracle catalog in `mod/scripts/dst_mcp/ui_map_oracle.lua`) with DST closed:
+Both serving (`npm run map:serve`) and training require Python 3.10+ with `torch` and `numpy` in `.local/venv` (or `DST_MAP_PYTHON`). Reinstall the client mod (`Adapter 0.30.0`, including the full v3 HUD Map Oracle catalog in [`mod/scripts/dst_mcp/ui_map_oracle.lua`](../mod/scripts/dst_mcp/ui_map_oracle.lua)) with DST closed:
 
 ```powershell
 npm ci
 npm run install:mod
 ```
 
-### 2. Provision MapUNet v3 Checkpoints (`.local/map_model/v3/`)
+### 2. Download or Train MapUNet v3 Checkpoints (`.local/map_model/v3/`)
 
-`map_model/serve.py` and `src/oracle.mjs` default to:
+Download the published `map-unet-v3` checkpoints directly from Hugging Face (`0xflicker/dst-mcp-models@map-unet-v3`) with SHA-256 verification and atomic writes:
+
+```powershell
+npm run map:download
+```
+
+This provisions the default checkpoints used by `map_model/serve.py` and `src/oracle.mjs`:
 - `.local/map_model/v3/surface_unet_v3.pt` (`39,087,121` B, SHA-256 `65246a7be87653c4c664299b96c3add85577f86acdfee874aeb52f683f9d433d`)
 - `.local/map_model/v3/caves_unet_v3.pt` (`39,067,715` B, SHA-256 `bb74be580d6b1d4770d70dd59f039dcc15ec9d06032b05513bc0000af8df5c2d`)
-
-> **Hugging Face note:** `npm run map:download` (`scripts/map-download.mjs`) currently still references the published v2 release (`map-unet-v2`) until v3 weights are uploaded to Hugging Face. Until then, provision `.local/map_model/v3/{surface,caves}_unet_v3.pt` locally or train them via `map_model/v3/` below.
 
 #### Generating & Training v3 From Scratch Locally
 
