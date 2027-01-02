@@ -58,8 +58,8 @@ All legacy combat stacks (`combat_v2`, `sim/dst-combat-sim`, `sim/dst-ag-sim`) h
 <table>
   <tr>
     <td align="center" width="33%">
-      <img src="docs/media/native-rl-overworld.gif" alt="2.5D WebGL2 replay of Wilson dodging a charging Clockwork Rook" width="100%" /><br />
-      <strong>Overworld</strong> — Clockwork Rook charge dodge
+      <img src="docs/media/native-rl-overworld.gif" alt="2.5D WebGL2 replay of Wilson tracking and fighting a Clockwork Rook" width="100%" /><br />
+      <strong>Overworld</strong> — Mob tracking
     </td>
     <td align="center" width="33%">
       <img src="docs/media/native-rl-caves.gif" alt="2.5D WebGL2 replay of Wilson dropping a lantern and fighting Damaged Clockworks in the Ruins" width="100%" /><br />
