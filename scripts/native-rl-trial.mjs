@@ -33,7 +33,7 @@ const DEFAULT_VIEWER_BIN = join(
 export const CHAMPION_SUITES = {
   overworld: {
     shard: 'overworld',
-    defaultCheckpoint: join(REPO_ROOT, '.local/newyear/ow_full_ny1/best.pt'),
+    defaultCheckpoint: join(REPO_ROOT, '.local/native_rl_models/overworld.pt'),
     scenarios: [
       {
         name: 'spider', shard: 'overworld', task_mode: 'fight_clear', timeout_seconds: 90,
@@ -73,7 +73,7 @@ export const CHAMPION_SUITES = {
   },
   caves: {
     shard: 'caves',
-    defaultCheckpoint: join(REPO_ROOT, '.local/newyear/cv_anchor_ny/best.pt'),
+    defaultCheckpoint: join(REPO_ROOT, '.local/native_rl_models/caves.pt'),
     scenarios: [
       {
         name: 'cave_spiders', shard: 'caves', task_mode: 'fight_clear', timeout_seconds: 120,
@@ -99,7 +99,7 @@ export const CHAMPION_SUITES = {
   },
   ancient_guardian: {
     shard: 'caves',
-    defaultCheckpoint: join(REPO_ROOT, '.local/newyear/cv_anchor_ny/best.pt'),
+    defaultCheckpoint: join(REPO_ROOT, '.local/native_rl_models/ag.pt'),
     scenarios: [
       {
         name: 'ancient_guardian',

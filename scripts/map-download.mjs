@@ -6,7 +6,7 @@ import { pathToFileURL } from 'node:url';
 import { localRoot, projectRoot } from './paths.mjs';
 
 export const DEFAULT_HF_REPO = '0xflicker/dst-mcp-models';
-export const DEFAULT_HF_REVISION = 'map-unet-v2';
+export const DEFAULT_HF_REVISION = 'map-unet-v3';
 export const DEFAULT_HF_BASE_URL = 'https://huggingface.co';
 export const MAX_CHECKPOINT_BYTES = 512 * 1024 * 1024;
 export const MAX_MANIFEST_BYTES = 1024 * 1024;
@@ -19,19 +19,19 @@ export const PINNED_MAP_UNET_RELEASE = Object.freeze({
   repo: DEFAULT_HF_REPO,
   revision: DEFAULT_HF_REVISION,
   trackingRevision: DEFAULT_HF_REVISION,
-  taxonomyHash: '3ad1b680272899b5',
+  taxonomyHash: 'f45853067b132027',
   files: Object.freeze({
     surface: Object.freeze({
-      remotePath: 'map_unet/surface_unet.pt',
-      filename: 'surface_unet.pt',
-      sha256: '9772b3e979ea4c30c23b415b043cd9e79d53214d9803b3a27c07282261ec6d0a',
-      bytes: 39073724,
+      remotePath: 'map_unet/surface_unet_v3.pt',
+      filename: 'surface_unet_v3.pt',
+      sha256: '65246a7be87653c4c664299b96c3add85577f86acdfee874aeb52f683f9d433d',
+      bytes: 39087121,
     }),
     caves: Object.freeze({
-      remotePath: 'map_unet/caves_unet.pt',
-      filename: 'caves_unet.pt',
-      sha256: '9259b2d6819744829064247cdf99bd824bfcb27b70096a2a0ab31f8cf59a6ce4',
-      bytes: 39065070,
+      remotePath: 'map_unet/caves_unet_v3.pt',
+      filename: 'caves_unet_v3.pt',
+      sha256: 'bb74be580d6b1d4770d70dd59f039dcc15ec9d06032b05513bc0000af8df5c2d',
+      bytes: 39067715,
     }),
   }),
 });
@@ -41,7 +41,7 @@ const ALLOWED_HTTP_METHODS = new Set(['GET', 'HEAD']);
 const REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const SAFE_REPO_SEGMENT = /^[A-Za-z0-9._-]+$/;
 const SAFE_REV_SEGMENT = /^[A-Za-z0-9._-]+$/;
-const SAFE_REMOTE_PATH = /^map_unet\/[A-Za-z0-9._-]+$/;
+const SAFE_REMOTE_PATH = /^(?:map_unet|native_rl)\/[A-Za-z0-9._-]+$/;
 const SHA256_HEX = /^[0-9a-f]{64}$/;
 const SAFE_TOKEN_CHARS = /^[\x21-\x7e]+$/;
 const DARWIN_SYSTEM_LINKS = new Set(['/var', '/tmp', '/etc']);
@@ -90,18 +90,18 @@ export function validateShard(shard) {
   return shard;
 }
 
-function validateRemotePath(remotePath) {
-  if (typeof remotePath !== 'string' || !SAFE_REMOTE_PATH.test(remotePath)) {
+export function validateRemotePath(remotePath, prefix = 'map_unet/') {
+  if (typeof remotePath !== 'string' || !SAFE_REMOTE_PATH.test(remotePath) || !remotePath.startsWith(prefix)) {
     throw new Error(`Invalid manifest remote_path: ${JSON.stringify(remotePath)}`);
   }
-  const base = remotePath.slice('map_unet/'.length);
+  const base = remotePath.slice(prefix.length);
   if (base === '.' || base === '..') {
     throw new Error(`Invalid manifest remote_path: ${JSON.stringify(remotePath)}`);
   }
   return remotePath;
 }
 
-function validateAuthToken(rawToken) {
+export function validateAuthToken(rawToken) {
   if (rawToken == null || rawToken === '') return '';
   if (typeof rawToken !== 'string') {
     throw new Error('Invalid HF_TOKEN: expected string');
@@ -146,10 +146,10 @@ export function buildConfigUrl(baseUrl, repo, revision, { allowHttpLoopback = fa
   return new URL(`/${encodedRepo}/resolve/${encodedRev}/config.json`, base.origin);
 }
 
-export function buildResolveUrl(baseUrl, repo, revision, remotePath, { allowHttpLoopback = false } = {}) {
+export function buildResolveUrl(baseUrl, repo, revision, remotePath, { allowHttpLoopback = false, prefix = 'map_unet/' } = {}) {
   const validRepo = validateRepoId(repo);
   const validRev = validateRevision(revision);
-  const validPath = validateRemotePath(remotePath);
+  const validPath = validateRemotePath(remotePath, prefix);
   const base = new URL(baseUrl);
   assertAllowedUrl(base, { allowHttpLoopback });
   const encodedRepo = validRepo.split('/').map(encodeURIComponent).join('/');
@@ -163,7 +163,7 @@ export function buildResolveUrl(baseUrl, repo, revision, remotePath, { allowHttp
 export function parseDownloadArgs(argv = [], env = process.env) {
   const opts = {
     shard: 'both',
-    outDir: path.join(localRoot, 'map_model'),
+    outDir: path.join(localRoot, 'map_model', 'v3'),
     repo: (typeof env?.DST_MAP_HF_REPO === 'string' && env.DST_MAP_HF_REPO.trim()) || DEFAULT_HF_REPO,
     revision: (typeof env?.DST_MAP_HF_REVISION === 'string' && env.DST_MAP_HF_REVISION.trim()) || DEFAULT_HF_REVISION,
     force: false,
@@ -222,14 +222,14 @@ export function formatUsage() {
   return [
     'Usage: npm run map:download -- [options]',
     '',
-    'Downloads verified MapUNet Overworld & Caves checkpoints from Hugging Face Hub',
-    'into .local/map_model/ with SHA-256 integrity checking and atomic file writes.',
+    'Downloads verified MapUNet v3 Overworld & Caves checkpoints from Hugging Face Hub',
+    'into .local/map_model/v3/ with SHA-256 integrity checking and atomic file writes.',
     'Existing files matching the expected SHA-256 are skipped; differing existing',
     'checkpoints (such as locally trained models) are preserved unless --force is set.',
     '',
     'Options:',
     '  --shard <surface|caves|both>  Shards to download (default: both)',
-    '  --out-dir <path>              Target directory (default: .local/map_model)',
+    '  --out-dir <path>              Target directory (default: .local/map_model/v3)',
     `  --repo <owner/name>           Hugging Face model repo (default: ${DEFAULT_HF_REPO})`,
     `  --revision <ref>              Git tag, branch, or commit SHA (default: ${DEFAULT_HF_REVISION})`,
     '  --force                       Overwrite existing checkpoints even if contents differ',
@@ -492,11 +492,11 @@ export async function fetchManifestFiles({
     if (!entry || typeof entry !== 'object') {
       throw new Error(`Manifest missing required shard entry: ${shard}`);
     }
-    const expectedFilename = `${shard}_unet.pt`;
-    if (entry.filename !== expectedFilename) {
-      throw new Error(`Manifest filename mismatch for ${shard}: expected ${expectedFilename}, got ${JSON.stringify(entry.filename)}`);
+    const allowedFilenames = new Set([`${shard}_unet_v3.pt`, `${shard}_unet.pt`]);
+    if (!allowedFilenames.has(entry.filename)) {
+      throw new Error(`Manifest filename mismatch for ${shard}: expected ${shard}_unet_v3.pt or ${shard}_unet.pt, got ${JSON.stringify(entry.filename)}`);
     }
-    const remotePath = validateRemotePath(entry.remote_path);
+    const remotePath = validateRemotePath(entry.remote_path, 'map_unet/');
     const sha256 = typeof entry.sha256 === 'string' ? entry.sha256.toLowerCase() : '';
     if (!SHA256_HEX.test(sha256)) {
       throw new Error(`Manifest has invalid sha256 for ${shard}: ${JSON.stringify(entry.sha256)}`);
@@ -506,7 +506,7 @@ export async function fetchManifestFiles({
     }
     out[shard] = {
       remotePath,
-      filename: expectedFilename,
+      filename: entry.filename,
       sha256,
       bytes: entry.bytes,
     };
@@ -562,7 +562,7 @@ export async function downloadVerifiedCheckpoint({
     }
   }
 
-  const url = buildResolveUrl(baseUrl, repo, revision, spec.remotePath, { allowHttpLoopback });
+  const url = buildResolveUrl(baseUrl, repo, revision, spec.remotePath, { allowHttpLoopback, prefix: spec.remotePrefix || 'map_unet/' });
   log(`[map:download] Fetching ${spec.filename} (${(spec.bytes / (1024 * 1024)).toFixed(1)} MiB) from ${repo}@${revision}...`);
   const { response, finalUrl, controller } = await fetchWithSafeRedirects(url, {
     fetchImpl,
@@ -706,7 +706,7 @@ export async function recordHubDownload({
 
 export async function downloadMapCheckpoints({
   shard = 'both',
-  outDir = path.join(localRoot, 'map_model'),
+  outDir = path.join(localRoot, 'map_model', 'v3'),
   repo = DEFAULT_HF_REPO,
   revision = DEFAULT_HF_REVISION,
   force = false,

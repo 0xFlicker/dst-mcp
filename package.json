@@ -16,6 +16,8 @@
     "start:game-server": "node scripts/server-start.mjs",
     "native-rl:serve": "node scripts/map-python.mjs -m sim.native_train.serve",
     "native-rl:trial": "node scripts/native-rl-trial.mjs",
+    "rl:download": "node scripts/rl-download.mjs",
+    "rl:serve": "node scripts/map-python.mjs -m sim.native_train.serve --models-dir .local/native_rl_models --device auto --port 8771",
     "call": "node scripts/call.mjs",
     "map:download": "node scripts/map-download.mjs",
     "map:generate": "node scripts/map-python.mjs -m map_model.generate_maps",

@@ -120,14 +120,14 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     schema_version: 1,
     files: {
       surface: {
-        remote_path: 'map_unet/surface_unet.pt',
-        filename: 'surface_unet.pt',
+        remote_path: 'map_unet/surface_unet_v3.pt',
+        filename: 'surface_unet_v3.pt',
         sha256: sha256Buf(surfaceBytes),
         bytes: surfaceBytes.length,
       },
       caves: {
-        remote_path: 'map_unet/caves_unet.pt',
-        filename: 'caves_unet.pt',
+        remote_path: 'map_unet/caves_unet_v3.pt',
+        filename: 'caves_unet_v3.pt',
         sha256: sha256Buf(cavesBytes),
         bytes: cavesBytes.length,
       },
@@ -166,7 +166,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
 
   const hub = await startServer((req, res) => {
     hubAuthHeaders.push(req.headers.authorization ?? null);
-    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/manifest.json') {
+    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/manifest.json') {
       res.writeHead(307, { Location: '/api/resolve-cache/manifest.json' });
       res.end();
       return;
@@ -177,17 +177,17 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
       res.end(body);
       return;
     }
-    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt') {
+    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/surface_unet_v3.pt') {
       res.writeHead(302, { Location: `${cdn.baseUrl}/cdn/surface.pt?sig=redacted` });
       res.end();
       return;
     }
-    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt') {
+    if (req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/caves_unet_v3.pt') {
       res.writeHead(302, { Location: `${cdn.baseUrl}/cdn/caves.pt?sig=redacted` });
       res.end();
       return;
     }
-    if (req.method === 'HEAD' && req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json') {
+    if (req.method === 'HEAD' && req.url === '/0xflicker/dst-mcp-models/resolve/map-unet-v3/config.json') {
       res.writeHead(307, { Location: `${cdn.baseUrl}/cdn/config.json` });
       res.end();
       return;
@@ -214,11 +214,11 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     assert.ok(hubAuthHeaders.every(h => h === 'Bearer hf_test_secret_token'));
     assert.deepEqual(cdnAuthHeaders, [null, null, null]);
 
-    const surfacePath = path.join(tmpDir, 'surface_unet.pt');
-    const cavesPath = path.join(tmpDir, 'caves_unet.pt');
+    const surfacePath = path.join(tmpDir, 'surface_unet_v3.pt');
+    const cavesPath = path.join(tmpDir, 'caves_unet_v3.pt');
     assert.equal((await sha256File(surfacePath)).sha256, manifest.files.surface.sha256);
     assert.equal((await sha256File(cavesPath)).sha256, manifest.files.caves.sha256);
-    assert.deepEqual(fs.readdirSync(tmpDir).sort(), ['caves_unet.pt', 'surface_unet.pt']);
+    assert.deepEqual(fs.readdirSync(tmpDir).sort(), ['caves_unet_v3.pt', 'surface_unet_v3.pt']);
 
     // Second run without --force skips re-downloading already verified checkpoints (and does not ping config.json)
     const second = await downloadMapCheckpoints({
@@ -304,7 +304,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
     // Concurrent destination creation during fetch MUST NOT be clobbered without --force (F-009)
     const concurrentDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-race-'));
     try {
-      const raceDest = path.join(concurrentDir, 'surface_unet.pt');
+      const raceDest = path.join(concurrentDir, 'surface_unet_v3.pt');
       const localTrainedBytes = Buffer.from('CONCURRENTLY_TRAINED_CHECKPOINT_DO_NOT_OVERWRITE');
       await assert.rejects(
         () => downloadMapCheckpoints({
@@ -324,12 +324,12 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
         /Refusing to overwrite.*created during download.*--force/,
       );
       assert.deepEqual(fs.readFileSync(raceDest), localTrainedBytes);
-      assert.deepEqual(fs.readdirSync(concurrentDir), ['surface_unet.pt']);
+      assert.deepEqual(fs.readdirSync(concurrentDir), ['surface_unet_v3.pt']);
 
       // Concurrent creation of an IDENTICAL verified file resolves cleanly as up_to_date without leaving temp files
       const sameDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-map-dl-race-same-'));
       try {
-        const sameDest = path.join(sameDir, 'surface_unet.pt');
+        const sameDest = path.join(sameDir, 'surface_unet_v3.pt');
         const raceSame = await downloadMapCheckpoints({
           shard: 'surface',
           outDir: sameDir,
@@ -346,7 +346,7 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
         });
         assert.equal(raceSame[0].status, 'up_to_date');
         assert.deepEqual(fs.readFileSync(sameDest), surfaceBytes);
-        assert.deepEqual(fs.readdirSync(sameDir), ['surface_unet.pt']);
+        assert.deepEqual(fs.readdirSync(sameDir), ['surface_unet_v3.pt']);
       } finally {
         fs.rmSync(sameDir, { recursive: true, force: true });
       }
@@ -361,24 +361,24 @@ test('downloadMapCheckpoints verifies SHA-256 across relative + cross-origin red
 });
 
 test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on default release without fetching manifest', async () => {
-  // 0. Independent literal regression check on shipped map-unet-v2 pins (F-001)
+  // 0. Independent literal regression check on shipped map-unet-v3 pins (F-001)
   assert.deepEqual(PINNED_MAP_UNET_RELEASE, {
     repo: '0xflicker/dst-mcp-models',
-    revision: 'map-unet-v2',
-    trackingRevision: 'map-unet-v2',
-    taxonomyHash: '3ad1b680272899b5',
+    revision: 'map-unet-v3',
+    trackingRevision: 'map-unet-v3',
+    taxonomyHash: 'f45853067b132027',
     files: {
       surface: {
-        remotePath: 'map_unet/surface_unet.pt',
-        filename: 'surface_unet.pt',
-        sha256: '9772b3e979ea4c30c23b415b043cd9e79d53214d9803b3a27c07282261ec6d0a',
-        bytes: 39073724,
+        remotePath: 'map_unet/surface_unet_v3.pt',
+        filename: 'surface_unet_v3.pt',
+        sha256: '65246a7be87653c4c664299b96c3add85577f86acdfee874aeb52f683f9d433d',
+        bytes: 39087121,
       },
       caves: {
-        remotePath: 'map_unet/caves_unet.pt',
-        filename: 'caves_unet.pt',
-        sha256: '9259b2d6819744829064247cdf99bd824bfcb27b70096a2a0ab31f8cf59a6ce4',
-        bytes: 39065070,
+        remotePath: 'map_unet/caves_unet_v3.pt',
+        filename: 'caves_unet_v3.pt',
+        sha256: 'bb74be580d6b1d4770d70dd59f039dcc15ec9d06032b05513bc0000af8df5c2d',
+        bytes: 39067715,
       },
     },
   });
@@ -405,7 +405,7 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       new RegExp(`Size mismatch.*expected ${PINNED_MAP_UNET_RELEASE.files.surface.bytes}`),
     );
     assert.deepEqual(seenUrls, [
-      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt',
+      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/surface_unet_v3.pt',
     ]);
 
     // 2. Exact pinned byte size with wrong content fails against pinned SHA-256 without manifest fetch
@@ -441,27 +441,27 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       new RegExp(`SHA-256 mismatch.*expected ${PINNED_MAP_UNET_RELEASE.files.caves.sha256}`),
     );
     assert.deepEqual(seenUrls, [
-      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt',
+      'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/caves_unet_v3.pt',
     ]);
     assert.deepEqual(fs.readdirSync(tmpDir), []);
 
     // 3. Successful pinned download uses production PINNED_MAP_UNET_RELEASE metadata (including trackingRevision)
-    //    to ping HEAD .../resolve/map-unet-v2/config.json once for both shards, skips tracking on up_to_date runs,
+    //    to ping HEAD .../resolve/map-unet-v3/config.json once for both shards, skips tracking on up_to_date runs,
     //    tracks mixed cached+downloaded runs, and treats both HTTP 404 and transport failures as non-fatal (F-002, F-003).
-    const miniSurface = Buffer.from('PINNED_MINI_SURFACE_V2');
-    const miniCaves = Buffer.from('PINNED_MINI_CAVES_V2');
+    const miniSurface = Buffer.from('PINNED_MINI_SURFACE_V3');
+    const miniCaves = Buffer.from('PINNED_MINI_CAVES_V3');
     const miniPinned = {
       ...PINNED_MAP_UNET_RELEASE,
       files: {
         surface: {
-          remotePath: 'map_unet/surface_unet.pt',
-          filename: 'surface_unet.pt',
+          remotePath: 'map_unet/surface_unet_v3.pt',
+          filename: 'surface_unet_v3.pt',
           sha256: sha256Buf(miniSurface),
           bytes: miniSurface.length,
         },
         caves: {
-          remotePath: 'map_unet/caves_unet.pt',
-          filename: 'caves_unet.pt',
+          remotePath: 'map_unet/caves_unet_v3.pt',
+          filename: 'caves_unet_v3.pt',
           sha256: sha256Buf(miniCaves),
           bytes: miniCaves.length,
         },
@@ -475,13 +475,13 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       pinnedRelease: miniPinned,
       fetchImpl: async (url, init) => {
         requests.push({ method: init?.method, url });
-        if (url.endsWith('/surface_unet.pt')) {
+        if (url.endsWith('/surface_unet_v3.pt')) {
           return new Response(miniSurface, { status: 200, headers: { 'content-length': String(miniSurface.length) } });
         }
-        if (url.endsWith('/caves_unet.pt')) {
+        if (url.endsWith('/caves_unet_v3.pt')) {
           return new Response(miniCaves, { status: 200, headers: { 'content-length': String(miniCaves.length) } });
         }
-        if (url.endsWith('/resolve/map-unet-v2/config.json') && init?.method === 'HEAD') {
+        if (url.endsWith('/resolve/map-unet-v3/config.json') && init?.method === 'HEAD') {
           return new Response(null, { status: 200 });
         }
         return new Response(null, { status: 404 });
@@ -491,9 +491,9 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     });
     assert.deepEqual(okRun.map(r => r.status), ['downloaded', 'downloaded']);
     assert.deepEqual(requests, [
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt' },
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt' },
-      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/surface_unet_v3.pt' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/caves_unet_v3.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/config.json' },
     ]);
 
     // Up-to-date pinned re-run makes zero network requests
@@ -514,7 +514,7 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
 
     // Mixed cached (surface up_to_date) + downloaded (caves missing) still triggers HEAD config.json once
     // and succeeds even when HEAD returns HTTP 404 (F-003)
-    fs.unlinkSync(path.join(tmpDir, 'caves_unet.pt'));
+    fs.unlinkSync(path.join(tmpDir, 'caves_unet_v3.pt'));
     requests.length = 0;
     const mixed404Run = await downloadMapCheckpoints({
       shard: 'both',
@@ -522,10 +522,10 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       pinnedRelease: miniPinned,
       fetchImpl: async (url, init) => {
         requests.push({ method: init?.method, url });
-        if (url.endsWith('/caves_unet.pt')) {
+        if (url.endsWith('/caves_unet_v3.pt')) {
           return new Response(miniCaves, { status: 200, headers: { 'content-length': String(miniCaves.length) } });
         }
-        if (url.endsWith('/resolve/map-unet-v2/config.json') && init?.method === 'HEAD') {
+        if (url.endsWith('/resolve/map-unet-v3/config.json') && init?.method === 'HEAD') {
           return new Response('not found', { status: 404 });
         }
         return new Response(null, { status: 500 });
@@ -535,8 +535,8 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     });
     assert.deepEqual(mixed404Run.map(r => r.status), ['up_to_date', 'downloaded']);
     assert.deepEqual(requests, [
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/caves_unet.pt' },
-      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/caves_unet_v3.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/config.json' },
     ]);
 
     // Transport exception on HEAD config.json is strictly non-fatal after checkpoints succeed
@@ -548,7 +548,7 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
       pinnedRelease: miniPinned,
       fetchImpl: async (url, init) => {
         requests.push({ method: init?.method, url });
-        if (url.endsWith('/surface_unet.pt')) {
+        if (url.endsWith('/surface_unet_v3.pt')) {
           return new Response(miniSurface, { status: 200, headers: { 'content-length': String(miniSurface.length) } });
         }
         throw new TypeError('simulated tracking network failure');
@@ -558,8 +558,8 @@ test('downloadMapCheckpoints uses pinned Hugging Face metadata directly on defau
     });
     assert.equal(trackingFailsRun[0].status, 'downloaded');
     assert.deepEqual(requests, [
-      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/map_unet/surface_unet.pt' },
-      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v2/config.json' },
+      { method: 'GET', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/map_unet/surface_unet_v3.pt' },
+      { method: 'HEAD', url: 'https://huggingface.co/0xflicker/dst-mcp-models/resolve/map-unet-v3/config.json' },
     ]);
 
     // 4. Tracking redirect chain enforces a single total deadline rather than resetting per hop (F-001)
