@@ -3672,6 +3672,10 @@ class LiveServeAndEncoderTests(unittest.TestCase):
                 r_ov = svc.act({**snap_cv, "session": "s_multi", "activation_id": "a1", "step": 4, "specialist": "overworld"})
                 self.assertEqual(r_ov["specialist"], "overworld")
 
+                # Literal "auto" specialist normalizes to automatic shard routing cleanly
+                r_auto = svc.act({**snap_ow, "session": "s_multi", "activation_id": "a1", "step": 5, "specialist": "auto"})
+                self.assertEqual(r_auto["specialist"], "overworld")
+
                 # CASTSPELL action forwards toss_target identically to TOSS
                 from sim.native_train.serve import _decode_dispatch
                 disp = _decode_dispatch(

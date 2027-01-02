@@ -126,7 +126,7 @@ export function computeFileSha256(filePath) {
   return createHash('sha256').update(readFileSync(filePath)).digest('hex');
 }
 
-export function verifyPolicyHealthForScenario(health, scenario, expectedCheckpoint = null, expectedSha256 = null) {
+export function verifyPolicyHealthForScenario(health, scenario, expectedCheckpoint = null, expectedSha256 = null, specialist = null) {
   if (!health || health.ok !== true) {
     throw new Error(`Policy /health is not ready for scenario ${scenario.name}`);
   }
@@ -134,8 +134,34 @@ export function verifyPolicyHealthForScenario(health, scenario, expectedCheckpoi
     || health.obs_dim !== 2347 || health.mask_dim !== 2250) {
     throw new Error(`Policy /health contract mismatch for ${scenario.name}: ${JSON.stringify(health)}`);
   }
-  if (typeof health.checkpoint !== 'string' || !health.checkpoint.trim()
-    || typeof health.checkpoint_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(health.checkpoint_sha256)) {
+  const targetSpec = (specialist && specialist !== 'auto')
+    ? specialist
+    : (scenario.suite === 'ancient_guardian' ? 'ag' : scenario.shard);
+  const specMap = health.specialists && typeof health.specialists === 'object' ? health.specialists : null;
+  let activeEntry = null;
+  let resolvedSpecialist = targetSpec ?? null;
+  if (specMap) {
+    if (targetSpec && Object.hasOwn(specMap, targetSpec)) {
+      activeEntry = specMap[targetSpec];
+      resolvedSpecialist = targetSpec;
+    } else if (specialist && specialist !== 'auto') {
+      throw new Error(
+        `Policy server for ${scenario.name} does not have requested specialist ${JSON.stringify(specialist)} loaded (loaded: ${Object.keys(specMap).join(', ') || 'none'}).`,
+      );
+    } else if (Object.keys(specMap).length === 1) {
+      const [onlyKey] = Object.keys(specMap);
+      activeEntry = specMap[onlyKey];
+      resolvedSpecialist = onlyKey;
+    } else {
+      throw new Error(
+        `Policy server for ${scenario.name} does not have specialist ${JSON.stringify(targetSpec)} loaded (loaded: ${Object.keys(specMap).join(', ') || 'none'}).`,
+      );
+    }
+  }
+  const actualCheckpoint = activeEntry?.checkpoint ?? health.checkpoint;
+  const actualSha256 = activeEntry?.checkpoint_sha256 ?? health.checkpoint_sha256;
+  if (typeof actualCheckpoint !== 'string' || !actualCheckpoint.trim()
+    || typeof actualSha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(actualSha256)) {
     throw new Error(
       `Policy /health for ${scenario.name} is missing verified checkpoint path or 64-hex checkpoint_sha256.`,
     );
@@ -146,9 +172,9 @@ export function verifyPolicyHealthForScenario(health, scenario, expectedCheckpoi
     );
   }
   const reqCheckpoint = expectedCheckpoint ?? scenario.defaultCheckpoint;
-  if (reqCheckpoint && resolve(String(health.checkpoint)) !== resolve(String(reqCheckpoint))) {
+  if (reqCheckpoint && resolve(String(actualCheckpoint)) !== resolve(String(reqCheckpoint))) {
     throw new Error(
-      `Policy server checkpoint (${health.checkpoint}) does not match required checkpoint (${reqCheckpoint}) for ${scenario.name}.`,
+      `Policy server checkpoint (${actualCheckpoint}) for specialist ${resolvedSpecialist ?? 'default'} does not match required checkpoint (${reqCheckpoint}) for ${scenario.name}.`,
     );
   }
   let reqSha = null;
@@ -164,11 +190,16 @@ export function verifyPolicyHealthForScenario(health, scenario, expectedCheckpoi
       `Cannot verify checkpoint SHA-256 for ${scenario.name}: ${reqCheckpoint ?? 'checkpoint'} not found on disk (pass --expected-sha256 to verify an external server).`,
     );
   }
-  if (health.checkpoint_sha256.toLowerCase() !== reqSha) {
+  if (actualSha256.toLowerCase() !== reqSha) {
     throw new Error(
-      `Policy server checkpoint_sha256 (${health.checkpoint_sha256}) does not match expected SHA-256 (${reqSha}) for ${scenario.name}.`,
+      `Policy server checkpoint_sha256 (${actualSha256}) for specialist ${resolvedSpecialist ?? 'default'} does not match expected SHA-256 (${reqSha}) for ${scenario.name}.`,
     );
   }
+  return {
+    specialist: resolvedSpecialist,
+    checkpoint: actualCheckpoint,
+    checkpoint_sha256: actualSha256.toLowerCase(),
+  };
 }
 
 export function verifyLiveScenarioPreconditions(obs, scenario) {
@@ -365,6 +396,7 @@ async function waitForPolicyHealth(baseUrl, timeoutMs = 20000) {
 export async function spawnPolicyServer({
   python = DEFAULT_PYTHON,
   checkpoint,
+  specialist = null,
   shard = 'auto',
   port,
   telemetryDir = null,
@@ -372,9 +404,14 @@ export async function spawnPolicyServer({
   ticksPerStep = 3,
 }) {
   const resolvedPort = port ?? (await allocateFreeLoopbackPort());
+  const ckptFlag = specialist === 'ag'
+    ? '--ag-checkpoint'
+    : (specialist === 'caves'
+      ? '--caves-checkpoint'
+      : (specialist === 'overworld' ? '--overworld-checkpoint' : '--checkpoint'));
   const args = [
     '-m', 'sim.native_train.serve',
-    '--checkpoint', checkpoint,
+    ckptFlag, checkpoint,
     '--host', '127.0.0.1',
     '--port', String(resolvedPort),
     '--shard', shard,
@@ -1247,16 +1284,20 @@ export async function runLiveTrialSuite(opts) {
 
     for (const sc of scenarios) {
       const useLua = opts.backend === 'lua';
+      const targetSpecialist = (opts.specialist && opts.specialist !== 'auto')
+        ? opts.specialist
+        : (sc.suite === 'ancient_guardian' ? 'ag' : sc.shard);
       const requiredCheckpoint = opts.checkpoint ?? sc.defaultCheckpoint;
       let policyBase = useLua ? null : opts.policyUrl;
       let health = null;
+      let verifiedSpec = null;
 
       if (!useLua) {
         if (policyBase) {
           health = await waitForPolicyHealth(policyBase, 5000);
-          verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256);
+          verifiedSpec = verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256, targetSpecialist);
         } else {
-          const wantedKey = `${resolve(requiredCheckpoint)}::${sc.shard}`;
+          const wantedKey = `${resolve(requiredCheckpoint)}::${sc.shard}::${targetSpecialist}`;
           if (!spawnedSrv || activeKey !== wantedKey) {
             if (spawnedSrv) {
               await spawnedSrv.stop();
@@ -1266,6 +1307,7 @@ export async function runLiveTrialSuite(opts) {
             spawnedSrv = await spawnPolicyServer({
               python: opts.python,
               checkpoint: requiredCheckpoint,
+              specialist: targetSpecialist,
               shard: sc.shard,
               telemetryDir: join(outDir, 'serve-telemetry'),
             });
@@ -1273,16 +1315,17 @@ export async function runLiveTrialSuite(opts) {
           }
           policyBase = spawnedSrv.baseUrl;
           health = spawnedSrv.health;
-          verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256);
+          verifiedSpec = verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256, targetSpecialist);
         }
       }
 
       checkpointsUsed[sc.name] = useLua
-        ? { backend: 'lua', specialist: opts.specialist ?? (sc.suite === 'ancient_guardian' ? 'ag' : sc.shard), shard: sc.shard }
+        ? { backend: 'lua', specialist: targetSpecialist, shard: sc.shard }
         : {
           backend: opts.backend,
-          checkpoint: health.checkpoint,
-          checkpoint_sha256: health.checkpoint_sha256,
+          specialist: verifiedSpec?.specialist ?? targetSpecialist,
+          checkpoint: verifiedSpec?.checkpoint ?? health.checkpoint,
+          checkpoint_sha256: verifiedSpec?.checkpoint_sha256 ?? health.checkpoint_sha256,
           shard: health.shard,
         };
       const policyPort = policyBase ? Number(new URL(policyBase).port || 8771) : undefined;
@@ -1302,8 +1345,9 @@ export async function runLiveTrialSuite(opts) {
       trials.push({
         ...trial,
         backend: opts.backend,
-        checkpoint: health?.checkpoint ?? 'pure_lua_distilled',
-        checkpoint_sha256: health?.checkpoint_sha256 ?? null,
+        specialist: verifiedSpec?.specialist ?? targetSpecialist,
+        checkpoint: verifiedSpec?.checkpoint ?? 'pure_lua_distilled',
+        checkpoint_sha256: verifiedSpec?.checkpoint_sha256 ?? null,
       });
     }
 

@@ -2743,11 +2743,12 @@ impl Reward {
             self.corner_pin_steps = 0;
             return 0.0;
         }
+        // `view.env.clr8` is in world units (`0.0..=NATIVE_V1_RAY_RANGE`, 0.5u steps).
         let tight_rays = view
             .env
             .clr8
             .iter()
-            .filter(|&&r| r < 3.5 / crate::NATIVE_V1_RAY_RANGE)
+            .filter(|&&r| r < 3.5)
             .count();
         let hostile_close = view.entities.iter().any(|e| {
             let dist = (e.x - view.player.x).hypot(e.z - view.player.z);
@@ -9385,5 +9386,41 @@ mod tests {
                 .unwrap();
             assert!(!has_sh, "high-sanity AG arrival must not spawn a Ruins shadow");
         }
+    }
+
+    #[test]
+    fn corner_pin_cost_uses_world_units_for_clr8_rays() {
+        let mut reward = Reward::default();
+        let outcome = Outcome(
+            false, false, 0.0, 0, 0.0, 0.0, 0, 0, 0, 0, 0, 0.0, 0.0, 0.0, 0, 150.0, 0, 1.0,
+        );
+        let cfg = RewardConfig {
+            guardian: true,
+            ..RewardConfig::default()
+        };
+        let mut view = ZeroCheatView::default();
+        view.entities.push(crate::ClientEntitySnap {
+            x: 5.0,
+            z: 0.0,
+            is_epic: true,
+            has_combat: true,
+            is_hostile: true,
+            is_aggroed: true,
+            ..crate::ClientEntitySnap::default()
+        });
+
+        // Rays at 4.5 world units (>= 3.5u): no corner pin penalty even after 20 steps.
+        view.env.clr8 = [4.5; 8];
+        for _ in 0..20 {
+            assert_eq!(reward.corner_pin_cost(&outcome, &view, cfg), 0.0);
+        }
+
+        // Realistic nearby walls at 1.5..2.5 world units (< 3.5u, >= 5 rays): triggers after 15 steps!
+        view.env.clr8 = [1.5, 2.0, 2.5, 2.0, 1.5, 3.0, 8.0, 10.0];
+        for _ in 0..15 {
+            assert_eq!(reward.corner_pin_cost(&outcome, &view, cfg), 0.0);
+        }
+        let pen = reward.corner_pin_cost(&outcome, &view, cfg);
+        assert!(pen > 0.0, "expected corner pin penalty for walls at 1.5-3.0 world units, got {pen}");
     }
 }

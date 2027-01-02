@@ -1810,16 +1810,23 @@ fn hydrate_loaded_entities(
                     local entry = postpass_list[i]
                     local inst = entry.inst
                     if inst ~= nil and inst:IsValid() then
+                        local ent_label = tostring(inst.prefab or "?") .. ":" .. tostring(inst.GUID or "?")
                         if entry.data ~= nil and inst.SetPersistData ~= nil then
-                            pcall(inst.SetPersistData, inst, entry.data, newents)
+                            local ok_p, err_p = pcall(inst.SetPersistData, inst, entry.data, newents)
+                            if not ok_p then
+                                error("SetPersistData failed for " .. ent_label .. ": " .. tostring(err_p))
+                            end
                         end
                         if entry.scenario ~= nil and inst.AddComponent ~= nil then
-                            pcall(function()
+                            local ok_s, err_s = pcall(function()
                                 if inst.components.scenariorunner == nil then
                                     inst:AddComponent("scenariorunner")
                                 end
                                 inst.components.scenariorunner:SetScript(entry.scenario)
                             end)
+                            if not ok_s then
+                                error("scenario restore failed for " .. ent_label .. ": " .. tostring(err_s))
+                            end
                         end
                     end
                 end
@@ -1829,7 +1836,11 @@ fn hydrate_loaded_entities(
                     local entry = postpass_list[i]
                     local inst = entry.inst
                     if inst ~= nil and inst:IsValid() and inst.LoadPostPass ~= nil then
-                        pcall(inst.LoadPostPass, inst, newents, entry.data)
+                        local ent_label = tostring(inst.prefab or "?") .. ":" .. tostring(inst.GUID or "?")
+                        local ok_l, err_l = pcall(inst.LoadPostPass, inst, newents, entry.data)
+                        if not ok_l then
+                            error("LoadPostPass failed for " .. ent_label .. ": " .. tostring(err_l))
+                        end
                     end
                 end
             end)

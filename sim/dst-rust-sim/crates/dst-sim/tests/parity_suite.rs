@@ -3220,7 +3220,7 @@ fn phase4_two_pass_persist_data_and_user_session_restore() {
         seed: 9001,
         ..SimConfig::default()
     };
-    let mut sim = Simulation::from_loaded_world(cfg, loaded, scripts, anims)
+    let mut sim = Simulation::from_loaded_world(cfg, loaded, Arc::clone(&scripts), anims)
         .expect("boot 2-pass persisted world");
 
     let (workleft, is_stump, pig_hp, home_linked): (f64, bool, f64, bool) = sim
@@ -3329,5 +3329,43 @@ fn phase4_two_pass_persist_data_and_user_session_restore() {
     assert!(
         sim.restore_user_session_lua(wilson_guid, evil_payload).is_err(),
         "zero-global sandbox must reject executable global calls in user session records"
+    );
+
+    // Codex R1 P1: component restoration failures during save hydration must propagate (never swallowed)!
+    let bad_entities = vec![HydratedEntity {
+        prefab: "pigman".to_owned(),
+        pos: Vec3::new(-6.0, 0.0, 0.0),
+        save_id: Some(701),
+        radius: None,
+        flags: 0,
+        data_lua: Some("{ health = { health = {} } }".to_owned()),
+        scenario: None,
+    }];
+    let bad_map = WorldMap::try_new(24, 24, world_tiles::GRASS).unwrap();
+    let bad_loaded = LoadedWorld::from_parts(
+        ShardKind::Surface,
+        bad_map,
+        RoadManager::new(),
+        TopologyGraph::default(),
+        GroundCreep::new(24, 24),
+        Vec3::ZERO,
+        bad_entities,
+    );
+    let bad_cfg = SimConfig {
+        population_mode: SimPopulationMode::RoiCrop {
+            center: Vec3::ZERO,
+            radius: 32.0,
+        },
+        seed: 9002,
+        ..SimConfig::default()
+    };
+    let err = match Simulation::from_loaded_world(bad_cfg, bad_loaded, scripts, core_gameplay_anim_catalog()) {
+        Ok(_) => panic!("SetPersistData failure must propagate out of Simulation::from_loaded_world"),
+        Err(e) => e,
+    };
+    let err_msg = format!("{err:#}");
+    assert!(
+        err_msg.contains("SetPersistData failed for pigman"),
+        "error must name entity and restoration stage, got: {err_msg}"
     );
 }

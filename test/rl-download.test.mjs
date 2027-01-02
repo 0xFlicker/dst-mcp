@@ -122,3 +122,35 @@ test('downloadRlCheckpoints fetches verified Overworld, Caves, and AG checkpoint
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });
+
+test('downloadRlCheckpoints enforces per-chunk timeout when manifest body stalls after headers', async () => {
+  const hub = await startServer((req, res) => {
+    if (req.url === `/0xflicker/dst-mcp-models/resolve/${DEFAULT_RL_HF_REVISION}/native_rl/manifest.json`) {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.write('{"schema_version":1,"files":{');
+      // Intentionally stall without calling res.end()!
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dst-rl-stall-'));
+  try {
+    await assert.rejects(
+      () => downloadRlCheckpoints({
+        specialist: 'overworld',
+        outDir: tmpDir,
+        baseUrl: hub.baseUrl,
+        allowHttpLoopback: true,
+        timeoutMs: 120,
+        env: {},
+        log: () => {},
+      }),
+      /stalled/i,
+    );
+  } finally {
+    await hub.close();
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});

@@ -4522,6 +4522,7 @@ do
             G = G, session = session, now = now, lifecycle = lifecycle,
             report_error = report_error, stop_player = stop_player,
             finish = finish, get_active = function() return active end,
+            get_mob_policy = function() return combat and combat.policy or nil end,
             native_rl = native_rl,
             catalog = CAT,
             http_url_valid = rl_http_url_valid,
@@ -4840,6 +4841,7 @@ do
                     native_rl.revoked_reason = nil
                     native_rl.sync({
                         active = true,
+                        origin = "hud",
                         backend = cm_preferred_backend(),
                         specialist = (boss_spec and boss_spec.specialist) or "ag",
                         task_mode = 4,
@@ -4855,8 +4857,9 @@ do
                     local tids = target_ent and { tostring(target_ent.GUID) } or {}
                     native_rl.sync({
                         active = true,
+                        origin = "hud",
                         backend = cm_preferred_backend(),
-                        specialist = "auto",
+                        specialist = nil,
                         task_mode = (#tids > 0) and 4 or 0,
                         target_ids = tids,
                         hz = 10,
@@ -4909,8 +4912,9 @@ do
                         or (mode == "defend_only" and 1 or 0)
                     native_rl.sync({
                         active = true,
+                        origin = "hud",
                         backend = cm_preferred_backend(),
-                        specialist = "auto",
+                        specialist = nil,
                         task_mode = task_mode,
                         target_ids = {},
                         hz = 10,
@@ -4920,7 +4924,9 @@ do
                 end,
                 toggle_passive_guard = function(opts)
                     local want = not (native_rl.ambush_armed == true)
-                    native_rl.backend = cm_preferred_backend()
+                    local pref = cm_preferred_backend()
+                    native_rl.guard_backend = pref
+                    native_rl.backend = pref
                     native_rl.revoked_activation_id = nil
                     native_rl.revoked_reason = nil
                     native_rl.ambush_armed = want

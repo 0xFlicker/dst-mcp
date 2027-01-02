@@ -120,7 +120,14 @@ const useRlCombat = useNativeRl;
  * to trigger a seamless `EvadeEscape` pivot when sustained lethal risk is detected.
  */
 export function evaluateNativeRiskAdvisor(observation, memory) {
-  const pol = observation?.native_rl?.last_rl_policy;
+  const nrl = observation?.native_rl;
+  const pol = nrl?.last_rl_policy;
+  const actId = nrl?.activation_id ?? null;
+  if (memory && memory.risk_advisor_activation_id !== actId) {
+    memory.risk_advisor_activation_id = actId;
+    memory.risk_advisor_strikes = 0;
+    memory.risk_advisor_last_step = null;
+  }
   if (!pol || typeof pol !== 'object') {
     return { evade: false, strikes: memory?.risk_advisor_strikes ?? 0, risk: null };
   }
@@ -130,16 +137,31 @@ export function evaluateNativeRiskAdvisor(observation, memory) {
   if (!Number.isFinite(pWin) || !Number.isFinite(pDeath) || !Number.isFinite(expDmg)) {
     return { evade: false, strikes: memory?.risk_advisor_strikes ?? 0, risk: null };
   }
+  const step = typeof nrl?.step === 'number' && Number.isFinite(nrl.step) ? nrl.step : null;
+  let strikes = memory?.risk_advisor_strikes ?? 0;
+  const risk = { p_win: pWin, p_death_5s: pDeath, expected_dmg_5s: expDmg };
+  if (step !== null && memory && memory.risk_advisor_last_step === step) {
+    if (strikes >= 2) {
+      return {
+        evade: true,
+        strikes,
+        risk,
+        reason: `Risk Advisor triggered EvadeEscape (p_death_5s=${pDeath.toFixed(2)}, p_win=${pWin.toFixed(2)}, exp_dmg_5s=${expDmg.toFixed(1)}).`,
+      };
+    }
+    return { evade: false, strikes, risk };
+  }
   const hp = observation?.player?.health?.current;
   const highRisk = pDeath >= 0.45
     || (pWin <= 0.25 && expDmg >= 45)
     || (pDeath >= 0.30 && Number.isFinite(hp) && hp <= 60);
   const safeNow = pDeath < 0.15 && (!Number.isFinite(hp) || hp > 65);
-  let strikes = memory?.risk_advisor_strikes ?? 0;
   if (highRisk) strikes += 1;
   else if (safeNow) strikes = 0;
-  if (memory) memory.risk_advisor_strikes = strikes;
-  const risk = { p_win: pWin, p_death_5s: pDeath, expected_dmg_5s: expDmg };
+  if (memory) {
+    memory.risk_advisor_strikes = strikes;
+    if (step !== null) memory.risk_advisor_last_step = step;
+  }
   if (strikes >= 2) {
     return {
       evade: true,

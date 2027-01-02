@@ -12,7 +12,9 @@ import {
   buildResolveUrl,
   downloadVerifiedCheckpoint,
   fetchWithSafeRedirects,
+  readChunkWithTimeout,
   recordHubDownload,
+  sanitizeUrlForError,
   validateAuthToken,
   validateRemotePath,
   validateRepoId,
@@ -107,19 +109,29 @@ export async function fetchRlManifestFiles({
     allowHttpLoopback,
     prefix: 'native_rl/',
   });
-  const { response, controller } = await fetchWithSafeRedirects(manifestUrl, {
+  const { response, finalUrl, controller } = await fetchWithSafeRedirects(manifestUrl, {
     fetchImpl,
     token,
     timeoutMs,
     allowHttpLoopback,
   });
-  if (!response.body) throw new Error('Empty response body fetching native_rl/manifest.json');
+  const sanitized = sanitizeUrlForError(finalUrl);
+  const clRaw = response.headers.get('content-length');
+  if (clRaw !== null) {
+    const cl = Number(clRaw);
+    if (Number.isFinite(cl) && cl > MAX_MANIFEST_BYTES) {
+      controller.abort();
+      await response.body?.cancel().catch(() => {});
+      throw new Error(`Manifest exceeds maximum allowed size (${MAX_MANIFEST_BYTES} bytes)`);
+    }
+  }
+  if (!response.body) throw new Error(`Empty response body fetching ${sanitized}`);
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0;
   try {
     while (true) {
-      const { done, value } = await reader.read();
+      const { done, value } = await readChunkWithTimeout(reader, controller, timeoutMs, sanitized);
       if (done) break;
       const buf = Buffer.from(value);
       total += buf.byteLength;
@@ -129,8 +141,10 @@ export async function fetchRlManifestFiles({
       }
       chunks.push(buf);
     }
-  } finally {
+  } catch (err) {
+    controller.abort();
     await reader.cancel().catch(() => {});
+    throw err;
   }
   const parsed = JSON.parse(Buffer.concat(chunks, total).toString('utf8'));
   if (!parsed || typeof parsed !== 'object' || !parsed.files || typeof parsed.files !== 'object') {

@@ -51,7 +51,7 @@ local WEB_RADIUS_BY_PREFAB = {
 
 function M.bind(ctx)
     local G = ctx.G
-    local pcall, pairs, ipairs, type = G.pcall, G.pairs, G.ipairs, G.type
+    local pcall, pairs, ipairs, type, error = G.pcall, G.pairs, G.ipairs, G.type, G.error
     local tostring, tonumber, math, table, json = G.tostring, G.tonumber, G.math, G.table, G.json
     local session = ctx.session
     local now = ctx.now
@@ -60,12 +60,177 @@ function M.bind(ctx)
     local stop_player = ctx.stop_player
     local finish = ctx.finish
     local get_active = ctx.get_active
+    local get_mob_policy = ctx.get_mob_policy
     local native_rl = ctx.native_rl
     local catalog = ctx.catalog
     local http_post_act = ctx.http_post_act
     local http_url_valid = ctx.http_url_valid
     local native_rl_default_url = ctx.native_rl_default_url
     local load_native_rl_lua_engine = ctx.load_native_rl_lua_engine
+
+    local function safe_call(fn, ...)
+        if type(fn) ~= "function" then return nil end
+        local ok, a, b, c = pcall(fn, ...)
+        if ok then return a, b, c end
+        return nil
+    end
+
+    local PORTABLE_LIGHT_PREFABS = {
+        torch = true, lantern = true, minerhat = true,
+        yellowstaff = true, opalstaff = true, pumpkin_lantern = true,
+    }
+
+    local function is_designated_guid(guid)
+        if not guid then return false end
+        local key = tostring(guid)
+        for _, tid in ipairs(native_rl.target_ids or {}) do
+            if tostring(tid) == key then return true end
+        end
+        return false
+    end
+
+    local function mob_disposition(ent)
+        if type(get_mob_policy) ~= "function" or not ent then return nil end
+        local ok_p, pol = pcall(get_mob_policy)
+        if not ok_p or type(pol) ~= "table" then return nil end
+        local tid = ent.GUID ~= nil and tostring(ent.GUID) or nil
+        if tid and type(pol.targets) == "table" and pol.targets[tid] ~= nil then
+            return pol.targets[tid]
+        end
+        if type(ent.prefab) == "string" and type(pol.prefabs) == "table" and pol.prefabs[ent.prefab] ~= nil then
+            return pol.prefabs[ent.prefab]
+        end
+        return nil
+    end
+
+    local function is_policy_protected(ent)
+        if not ent or is_designated_guid(ent.GUID) then return false end
+        local disp = mob_disposition(ent)
+        return disp == "safe" or disp == "ignore"
+    end
+
+    local function copy_shallow_list(arr)
+        if type(arr) ~= "table" then return nil end
+        local out = {}
+        for i = 1, #arr do out[i] = arr[i] end
+        return out
+    end
+
+    local function snapshot_rl_policy(pol)
+        if type(pol) ~= "table" then return nil end
+        local out = {}
+        for k, v in pairs(pol) do
+            if type(v) ~= "table" then out[k] = v end
+        end
+        return out
+    end
+
+    local function snapshot_telemetry(tel, fallback_action, pol_copy, step, tick_n)
+        if type(tel) ~= "table" then return nil end
+        local act_src = type(tel.action) == "table" and tel.action or fallback_action
+        local act_copy = nil
+        if type(act_src) == "table" then
+            act_copy = {}
+            for k, v in pairs(act_src) do
+                if type(v) ~= "table" then act_copy[k] = v end
+            end
+        end
+        local tp_copy = nil
+        if type(tel.policy) == "table" then
+            tp_copy = {}
+            for k, v in pairs(tel.policy) do
+                if type(v) == "table" then tp_copy[k] = copy_shallow_list(v)
+                else tp_copy[k] = v end
+            end
+        end
+        return {
+            action = act_copy,
+            policy = tp_copy,
+            rays = tel.rays,
+            vision = tel.vision,
+            task = tel.task,
+            masks = tel.masks,
+            recipes = tel.recipes,
+            entities_obs = tel.entities_obs,
+            rl_policy = pol_copy,
+            step = step,
+            tick = tick_n,
+        }
+    end
+
+    local function normalize_specialist(val)
+        if type(val) ~= "string" then return nil end
+        local s = val:lower()
+        if s == "" or s == "auto" then return nil end
+        return s
+    end
+
+    local function track_dropped_light(item, x, z)
+        if not (item and item.GUID and type(item.prefab) == "string" and PORTABLE_LIGHT_PREFABS[item.prefab]) then
+            return
+        end
+        local drops = native_rl.dropped_lights or {}
+        native_rl.dropped_lights = drops
+        drops[tostring(item.GUID)] = {
+            target_id = tostring(item.GUID),
+            prefab = item.prefab,
+            x = type(x) == "number" and x or nil,
+            z = type(z) == "number" and z or nil,
+        }
+    end
+
+    local function collect_carried_guids(player)
+        local carried = {}
+        local inv = player and player.replica and player.replica.inventory
+        if not inv then return carried end
+        if inv.GetEquips then
+            local eq = safe_call(inv.GetEquips, inv)
+            if type(eq) == "table" then
+                for _, it in pairs(eq) do if it and it.GUID then carried[tostring(it.GUID)] = true end end
+            end
+        end
+        if inv.GetItems then
+            local items = safe_call(inv.GetItems, inv)
+            if type(items) == "table" then
+                for _, it in pairs(items) do if it and it.GUID then carried[tostring(it.GUID)] = true end end
+            end
+        end
+        if inv.GetOverflowContainer then
+            local bp = safe_call(inv.GetOverflowContainer, inv)
+            if bp and bp.GetItems then
+                local bp_items = safe_call(bp.GetItems, bp)
+                if type(bp_items) == "table" then
+                    for _, it in pairs(bp_items) do if it and it.GUID then carried[tostring(it.GUID)] = true end end
+                end
+            end
+        end
+        return carried
+    end
+
+    local function reconcile_dropped_lights(player)
+        local drops = native_rl.dropped_lights
+        if type(drops) ~= "table" then return {} end
+        local carried = collect_carried_guids(player)
+        local ents = G.Ents or {}
+        local out = {}
+        for tid, rec in pairs(drops) do
+            if carried[tid] then
+                drops[tid] = nil
+            else
+                local ent = ents[tonumber(tid)]
+                if ent and ent:IsValid() and ent.Transform then
+                    local ex, _, ez = ent.Transform:GetWorldPosition()
+                    if type(ex) == "number" and type(ez) == "number" then
+                        rec.x = ex
+                        rec.z = ez
+                    end
+                end
+                out[#out + 1] = { target_id = rec.target_id, prefab = rec.prefab, x = rec.x, z = rec.z }
+            end
+        end
+        table.sort(out, function(a, b) return tostring(a.target_id) < tostring(b.target_id) end)
+        return out
+    end
 
     -- Optional read-only preparedfoods table from DST client scripts (zero-cheat static recipe stats).
     local PREPARED_FOODS = nil
@@ -268,13 +433,6 @@ function M.bind(ctx)
         mosquitosack = {8.0, "HEALING_MEDSMALL"},
         tillweedsalve = {8.0, "HEALING_MEDSMALL"},
     }
-
-    local function safe_call(fn, ...)
-        if type(fn) ~= "function" then return nil end
-        local ok, a, b, c = pcall(fn, ...)
-        if ok then return a, b, c end
-        return nil
-    end
 
     local function has_tag(ent, tag)
         if not (ent and ent.HasTag) then return false end
@@ -1045,26 +1203,31 @@ function M.bind(ctx)
                     local _, ent_accepts_fuel = collect_fuel_tags(ent)
                     local _, ent_repair_dst = collect_repair_tags(ent)
 
+                    local protected = is_policy_protected(ent)
+                    if protected then
+                        is_hostile = false
+                        is_aggroed = false
+                    end
                     local primary_action, secondary_action = nil, nil
                     local pos_v = type(G.Vector3) == "function" and G.Vector3(ex, ey, ez) or {x = ex, y = ey, z = ez}
                     if picker and picker.GetLeftClickActions then
                         local lacts = safe_call(picker.GetLeftClickActions, picker, pos_v, ent)
                         if type(lacts) == "table" and lacts[1] and lacts[1].action and lacts[1].action.id then
                             local aid = lacts[1].action.id
-                            if aid ~= "WALKTO" and aid ~= "LOOKAT" then primary_action = aid end
+                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and not (protected and aid == "ATTACK") then primary_action = aid end
                         end
                     end
                     if picker and picker.GetRightClickActions then
                         local racts = safe_call(picker.GetRightClickActions, picker, pos_v, ent)
                         if type(racts) == "table" and racts[1] and racts[1].action and racts[1].action.id then
                             local aid = racts[1].action.id
-                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and aid ~= primary_action then
+                            if aid ~= "WALKTO" and aid ~= "LOOKAT" and aid ~= primary_action and not (protected and aid == "ATTACK") then
                                 secondary_action = aid
                             end
                         end
                     end
                     if not primary_action then
-                        local attackable = has_combat and not is_dead and not has_tag(ent, "noattack")
+                        local attackable = has_combat and not is_dead and not protected and not has_tag(ent, "noattack")
                             and not has_tag(ent, "notarget") and not has_tag(ent, "invisible")
                         if attackable and (is_hostile or is_aggroed) then
                             primary_action = "ATTACK"
@@ -1297,6 +1460,9 @@ function M.bind(ctx)
         if verb == 1 then -- WORLD_PRIMARY
             local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
             if target and target:IsValid() and target.Transform and act_obj then
+                if act_code == "ATTACK" and is_policy_protected(target) then
+                    return
+                end
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
                 local mod = (act_code == "ATTACK") and 2 or 0
@@ -1309,6 +1475,9 @@ function M.bind(ctx)
         elseif verb == 2 then -- WORLD_SECONDARY
             local target = d.target_guid and ents[tonumber(d.target_guid)] or nil
             if target and target:IsValid() and target.Transform and act_obj then
+                if act_code == "ATTACK" and is_policy_protected(target) then
+                    return
+                end
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
                 G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, target, nil, true, 0, act_obj.canforce, act_obj.mod_name, nil, false)
@@ -1323,6 +1492,11 @@ function M.bind(ctx)
         elseif verb == 4 then -- INV_USE (buffered)
             if (act_code == "TOSS" or act_code == "CASTSPELL") and type(d.toss_target) == "table" and act_obj then
                 local cx, cz = clamp_click(px, pz, tonumber(d.toss_target[1]) or px, tonumber(d.toss_target[2]) or pz)
+                if act_code == "TOSS" then
+                    local inv = player.replica and player.replica.inventory
+                    local hands = inv and inv.GetEquippedItem and G.EQUIPSLOTS and safe_call(inv.GetEquippedItem, inv, G.EQUIPSLOTS.HANDS) or nil
+                    track_dropped_light(hands, cx, cz)
+                end
                 G.SendRPCToServer(G.RPC.RightClick, act_obj.code, cx, cz, nil, nil, true, 0, act_obj.canforce, act_obj.mod_name, nil, false)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             else
@@ -1335,6 +1509,7 @@ function M.bind(ctx)
         elseif verb == 5 then -- INV_DROP (instant)
             local item = d.src_guid and ents[tonumber(d.src_guid)] or nil
             if item and item:IsValid() and G.RPC.DropItemFromInvTile then
+                track_dropped_light(item, px, pz)
                 G.SendRPCToServer(G.RPC.DropItemFromInvTile, item, false)
                 native_rl.actions_dispatched = (native_rl.actions_dispatched or 0) + 1
             end
@@ -1395,12 +1570,13 @@ function M.bind(ctx)
         return #ids, alive_n, dead_n, confirmed_dead
     end
 
-    local function build_receipt(reason)
+    local function build_receipt(reason, act_id_override)
         native_rl.receipt_seq = (native_rl.receipt_seq or 0) + 1
         local t_total, t_alive, t_dead, t_dead_ids = update_target_status()
+        local dropped = reconcile_dropped_lights(G.ThePlayer)
         return {
             seq = native_rl.receipt_seq,
-            activation_id = native_rl.activation_id,
+            activation_id = act_id_override or native_rl.activation_id,
             handoff_reason = reason or "stopped",
             steps = native_rl.step or 0,
             actions_dispatched = native_rl.actions_dispatched or 0,
@@ -1412,13 +1588,14 @@ function M.bind(ctx)
             targets_alive = t_alive,
             targets_defeated = t_dead,
             targets_confirmed_dead = t_dead_ids,
+            dropped_lights = dropped,
             duration_s = native_rl.started_at and r3(now() - native_rl.started_at) or 0,
             rtt_last_ms = native_rl.rtt_last_ms,
             rtt_max_ms = native_rl.rtt_max_ms,
             backend = native_rl.backend or "lua",
             specialist = native_rl.last_rl_policy and native_rl.last_rl_policy.specialist or native_rl.specialist,
             last_error = native_rl.last_error,
-            last_rl_policy = native_rl.last_rl_policy,
+            last_rl_policy = snapshot_rl_policy(native_rl.last_rl_policy),
         }
     end
 
@@ -1427,6 +1604,7 @@ function M.bind(ctx)
         local had_motion = (tonumber(native_rl.last_move) or 0) ~= 0
         local job_id = native_rl.job_id
         native_rl.active = false
+        native_rl.origin = nil
         native_rl.job_id = nil
         native_rl.ambush_triggered = false
         native_rl.auto_disengage_when_clear = false
@@ -1465,6 +1643,7 @@ function M.bind(ctx)
         local msg = reason or "Manual gameplay input took control"
         if native_rl.activation_id then
             native_rl.revoked_activation_id = native_rl.activation_id
+            native_rl.revoked_status = "cancelled"
             native_rl.revoked_reason = msg
         end
         native_rl.ambush_armed = false
@@ -1481,7 +1660,8 @@ function M.bind(ctx)
         local ents = safe_call(G.TheSim.FindEntities, G.TheSim, px, 0, pz, radius or 16.0) or {}
         for _, ent in ipairs(ents) do
             if is_client_visible_entity(player, ent) and not has_tag(ent, "isdead") and not has_tag(ent, "corpse")
-                and not has_tag(ent, "player") and not has_tag(ent, "companion") and not has_tag(ent, "ally") then
+                and not has_tag(ent, "player") and not has_tag(ent, "companion") and not has_tag(ent, "ally")
+                and not is_policy_protected(ent) then
                 local mc = ent.replica and ent.replica.combat
                 if mc and mc.GetTarget and safe_call(mc.GetTarget, mc) == player then
                     return true, ent
@@ -1504,11 +1684,13 @@ function M.bind(ctx)
         local is_boss = threat_ent and threat_ent.prefab == "minotaur"
         native_rl.sync({
             active = true,
-            backend = native_rl.backend or "lua",
-            specialist = is_boss and "ag" or "auto",
+            origin = "ambush",
+            backend = native_rl.guard_backend or native_rl.backend or "lua",
+            url = native_rl.guard_url,
+            specialist = is_boss and "ag" or native_rl.guard_specialist,
             task_mode = is_boss and 4 or 0,
             target_ids = is_boss and threat_ent.GUID and { tostring(threat_ent.GUID) } or {},
-            hz = native_rl.hz or 10,
+            hz = native_rl.guard_hz or native_rl.hz or 10,
             auto_disengage_when_clear = true,
             activation_id = "nrl-guard-" .. tostring(math.floor(t * 1000)),
         })
@@ -1532,6 +1714,7 @@ function M.bind(ctx)
             waypoint = native_rl.waypoint,
             activation_id = native_rl.activation_id,
             revoked_activation_id = native_rl.revoked_activation_id,
+            revoked_status = native_rl.revoked_status,
             revoked_reason = native_rl.revoked_reason,
             step = native_rl.step or 0,
             req_seq = native_rl.req_seq or 0,
@@ -1588,21 +1771,10 @@ function M.bind(ctx)
         native_rl.step = (native_rl.step or 0) + 1
         native_rl.rtt_last_ms = r3(latency_ms or 0.0)
         native_rl.rtt_max_ms = math.max(native_rl.rtt_max_ms or 0, native_rl.rtt_last_ms)
-        native_rl.last_rl_policy = resp.rl_policy
+        local pol_copy = snapshot_rl_policy(resp.rl_policy)
+        native_rl.last_rl_policy = pol_copy
         if type(resp.telemetry) == "table" then
-            native_rl.last_telemetry = {
-                action = resp.telemetry.action or resp.action,
-                policy = resp.telemetry.policy,
-                rays = resp.telemetry.rays,
-                vision = resp.telemetry.vision,
-                task = resp.telemetry.task,
-                masks = resp.telemetry.masks,
-                recipes = resp.telemetry.recipes,
-                entities_obs = resp.telemetry.entities_obs,
-                rl_policy = resp.rl_policy,
-                step = resp.step,
-                tick = resp.tick,
-            }
+            native_rl.last_telemetry = snapshot_telemetry(resp.telemetry, resp.action, pol_copy, resp.step, resp.tick)
         end
         local ok_disp, err_disp = pcall(dispatch_action, resp)
         if not ok_disp then
@@ -1652,13 +1824,30 @@ function M.bind(ctx)
         end
 
         local t = now()
+        reconcile_dropped_lights(G.ThePlayer)
         if native_rl.auto_disengage_when_clear == true then
             local threatened = has_visible_aggro_threat(G.ThePlayer, 18.0)
-            local t_total, t_alive = update_target_status()
-            if not threatened and (t_total == 0 or t_alive == 0) then
+            local t_total, t_alive, t_dead = update_target_status()
+            if native_rl.job_id ~= nil and t_total > 0 then
+                if t_dead >= t_total and not threatened then
+                    native_rl.clear_since = native_rl.clear_since or t
+                    if (t - native_rl.clear_since) >= 1.0 then
+                        stop_native_rl("targets_defeated")
+                        return
+                    end
+                elseif t_alive == 0 and t_dead < t_total and not threatened then
+                    native_rl.clear_since = native_rl.clear_since or t
+                    if (t - native_rl.clear_since) >= 2.5 then
+                        stop_native_rl("target_lost")
+                        return
+                    end
+                else
+                    native_rl.clear_since = nil
+                end
+            elseif not threatened and (t_total == 0 or t_alive == 0) then
                 native_rl.clear_since = native_rl.clear_since or t
                 if (t - native_rl.clear_since) >= 2.5 then
-                    stop_native_rl("threats_cleared")
+                    stop_native_rl((t_total > 0 and t_dead >= t_total) and "targets_defeated" or "threats_cleared")
                     return
                 end
             else
@@ -1714,8 +1903,9 @@ function M.bind(ctx)
 
         local snap = build_client_snapshot(req_seq)
         if not snap then return end
-        if type(native_rl.specialist) == "string" then
-            snap.specialist = native_rl.specialist
+        local req_spec = normalize_specialist(native_rl.specialist)
+        if req_spec ~= nil then
+            snap.specialist = req_spec
         end
         local ok_enc, payload = pcall(json.encode_compliant, snap)
         if not ok_enc or not payload then
@@ -1769,6 +1959,16 @@ function M.bind(ctx)
         end)
     end
 
+    local function fail_activation_init(act_id, reason)
+        native_rl.last_error = reason
+        if act_id then
+            native_rl.revoked_activation_id = act_id
+            native_rl.revoked_status = "failed"
+            native_rl.revoked_reason = reason
+            native_rl.last_receipt = build_receipt("init_failed", act_id)
+        end
+    end
+
     function native_rl.sync(cfg)
         if type(cfg) ~= "table" then return end
         local want_active = cfg.active == true
@@ -1776,8 +1976,25 @@ function M.bind(ctx)
         if cfg.ambush_armed ~= nil then
             native_rl.ambush_armed = cfg.ambush_armed == true
         end
+        local req_backend = type(cfg.backend) == "string" and cfg.backend:lower() or nil
+        if cfg.origin == nil or cfg.origin == "bridge" then
+            if req_backend == "lua" then
+                native_rl.guard_backend = "lua"
+            elseif req_backend == "http" or req_backend == "cuda" or req_backend == "rl" then
+                native_rl.guard_backend = "http"
+            end
+            if cfg.hz ~= nil then
+                native_rl.guard_hz = clamp(tonumber(cfg.hz) or 10, 5, 20)
+            end
+            if type(cfg.url) == "string" and http_url_valid and http_url_valid(cfg.url) then
+                native_rl.guard_url = cfg.url
+            end
+            native_rl.guard_specialist = normalize_specialist(cfg.specialist)
+        end
         if not want_active then
-            if native_rl.active then stop_native_rl("disarmed_by_bridge") end
+            if native_rl.active and (native_rl.origin == "bridge" or cfg.force_stop == true) then
+                stop_native_rl("disarmed_by_bridge")
+            end
             return
         end
         if act_id and native_rl.revoked_activation_id == act_id then
@@ -1790,27 +2007,26 @@ function M.bind(ctx)
                 native_rl.waypoint = (type(cfg.waypoint) == "table" and #cfg.waypoint == 2) and cfg.waypoint or nil
             end
             if type(cfg.target_ids) == "table" then native_rl.target_ids = cfg.target_ids end
-            if type(cfg.specialist) == "string" then native_rl.specialist = cfg.specialist end
+            native_rl.specialist = normalize_specialist(cfg.specialist)
             return
         end
         if lifecycle() ~= "in_game" then
-            native_rl.last_error = "native_rl requires in_game lifecycle"
+            fail_activation_init(act_id, "native_rl requires in_game lifecycle")
             return
         end
         if not is_lag_comp_confirmed_off(G.ThePlayer) then
-            native_rl.last_error = "native_rl requires confirmed Lag Compensation OFF"
+            fail_activation_init(act_id, "native_rl requires confirmed Lag Compensation OFF")
             return
         end
         local bound_player = G.ThePlayer
         local bound_world = read_world_id()
         local bound_shard = read_shard()
         if not (bound_player and bound_player:IsValid() and bound_world ~= nil and bound_shard ~= nil) then
-            native_rl.last_error = "native_rl requires verified player, world, and shard identity"
+            fail_activation_init(act_id, "native_rl requires verified player, world, and shard identity")
             return
         end
 
         -- Resolve backend: `"lua"` (zero-HTTP pure-Lua) vs `"http"` (`"cuda"`/`"rl"` local full-size server).
-        local req_backend = type(cfg.backend) == "string" and cfg.backend:lower() or nil
         local backend
         if req_backend == "lua" then
             backend = "lua"
@@ -1828,7 +2044,7 @@ function M.bind(ctx)
         if backend == "lua" then
             local eng, eng_err = ensure_lua_engine()
             if not eng then
-                native_rl.last_error = eng_err or "lua backend unavailable"
+                fail_activation_init(act_id, eng_err or "lua backend unavailable")
                 return
             end
             pcall(eng.reset)
@@ -1836,7 +2052,7 @@ function M.bind(ctx)
             url = (type(cfg.url) == "string" and http_url_valid and http_url_valid(cfg.url))
                 and cfg.url or (type(native_rl_default_url) == "function" and native_rl_default_url() or nil)
             if not url then
-                native_rl.last_error = "invalid native_rl loopback URL"
+                fail_activation_init(act_id, "invalid native_rl loopback URL")
                 return
             end
         end
@@ -1845,9 +2061,10 @@ function M.bind(ctx)
 
         stop_native_rl("rearmed")
         native_rl.active = true
+        native_rl.origin = type(cfg.origin) == "string" and cfg.origin or (cfg.job_id and "job" or "bridge")
         native_rl.job_id = type(cfg.job_id) == "string" and cfg.job_id or nil
         native_rl.backend = backend
-        native_rl.specialist = type(cfg.specialist) == "string" and cfg.specialist or nil
+        native_rl.specialist = normalize_specialist(cfg.specialist)
         native_rl.auto_disengage_when_clear = cfg.auto_disengage_when_clear == true
         native_rl.clear_since = nil
         native_rl.pursuing_target = nil
@@ -1857,9 +2074,11 @@ function M.bind(ctx)
         native_rl.waypoint = (type(cfg.waypoint) == "table" and #cfg.waypoint == 2) and cfg.waypoint or nil
         native_rl.target_ids = type(cfg.target_ids) == "table" and cfg.target_ids or {}
         native_rl.seen_dead_targets = {}
+        native_rl.dropped_lights = {}
         native_rl.timeout_seconds = tonumber(cfg.timeout_seconds) or 180
         native_rl.activation_id = act_id or ("nrl-" .. tostring(now()))
         native_rl.revoked_activation_id = nil
+        native_rl.revoked_status = nil
         native_rl.revoked_reason = nil
         native_rl.started_at = now()
         native_rl.last_ok_at = now()
@@ -1911,10 +2130,11 @@ function M.bind(ctx)
         end
         native_rl.sync({
             active = true,
+            origin = "job",
             job_id = job.id,
             backend = req_backend,
             url = url,
-            specialist = (args and type(args.specialist) == "string") and args.specialist or (is_ag and "ag" or "auto"),
+            specialist = (args and normalize_specialist(args.specialist)) or (is_ag and "ag" or nil),
             task_mode = 4,
             target_ids = target and target.GUID and { tostring(target.GUID) } or {},
             hz = args and tonumber(args.hz) or 10,

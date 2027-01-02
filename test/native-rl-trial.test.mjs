@@ -1258,3 +1258,377 @@ test('dst_native_rl_mode dual-backend (lua/cuda), specialist routing, survival h
   assert.equal(sum.combat.native_rl.backend, 'lua');
   assert.equal(sum.combat.native_rl.risk.p_death_5s, 0.62);
 });
+
+test('Codex R1 regressions: bridge revocations/rearm/dropped_lights/dedup, Risk Advisor step gating, and multi-specialist trial health', async () => {
+  const { GameBridge } = await import('../src/bridge.mjs');
+  const { evaluateNativeRiskAdvisor } = await import('../src/survival.mjs');
+  const { verifyPolicyHealthForScenario, resolveScenarios } = await import('../scripts/native-rl-trial.mjs');
+
+  let now = 20_000;
+  const bridge = new GameBridge({ clock: () => now });
+  const baseObs = (overrides = {}) => ({
+    lifecycle: 'in_game',
+    world: { id: 'w-r1', shard: 'surface', day: 1, phase: 'day', isday: true },
+    player: {
+      prefab: 'wilson', x: 0, z: 0, facing: 0,
+      health: { current: 150, max: 150 }, hunger: { current: 140, max: 150 }, sanity: { current: 190, max: 200 },
+      controls_enabled: true, movement_prediction: false, in_light: true, light: 1.0,
+    },
+    inventory: {
+      equipped: {},
+      items: [
+        { item_id: '50', prefab: 'torch', finiteuses: 1, location: 'inventory' },
+        { item_id: '51', prefab: 'axe', finiteuses: 1, location: 'inventory' },
+        { item_id: '52', prefab: 'cutgrass', count: 4, location: 'inventory' },
+        { item_id: '53', prefab: 'twigs', count: 4, location: 'inventory' },
+      ],
+      counts: { torch: 1, axe: 1, cutgrass: 4, twigs: 4 },
+      free_slots: 11,
+    },
+    targets: [
+      { target_id: '301', prefab: 'evergreen', action: 'CHOP', product: 'log', x: 5, z: 0, distance: 5, approach: { reachable: true } },
+    ],
+    threats: [], mobs: [], structures: [], lights: [],
+    exploration_points: [{ x: 10, z: 0, passable: true }],
+    map_samples: [{ x: 0, z: 0, passable: true }, { x: 10, z: 0, passable: true }],
+    ...overrides,
+  });
+
+  bridge.exchange({ session: 's-r1', seq: 1, lifecycle: 'in_game', observation: baseObs(), results: [] });
+
+  // 1. P2: Rearm (new activation_id) when non-live-updatable settings change (port, hz, timeout, auto_disengage_when_clear).
+  const a0 = bridge.setNativeRlMode({ active: true, backend: 'http', port: 8771, hz: 10, timeout_seconds: 90, auto_disengage_when_clear: false });
+  const aSame = bridge.setNativeRlMode({ active: true, backend: 'http', port: 8771, hz: 10, timeout_seconds: 90, auto_disengage_when_clear: false, task_mode: 'evade_escape', waypoint: [4, 5] });
+  assert.equal(aSame.activation_id, a0.activation_id, 'Live task_mode/waypoint update preserves activation_id');
+  const aPort = bridge.setNativeRlMode({ active: true, backend: 'http', port: 8772, hz: 10, timeout_seconds: 90, auto_disengage_when_clear: false });
+  assert.notEqual(aPort.activation_id, a0.activation_id, 'Changing HTTP port must mint a new activation_id');
+  const aHz = bridge.setNativeRlMode({ active: true, backend: 'http', port: 8772, hz: 15, timeout_seconds: 90, auto_disengage_when_clear: false });
+  assert.notEqual(aHz.activation_id, aPort.activation_id, 'Changing hz must mint a new activation_id');
+  const aDis = bridge.setNativeRlMode({ active: true, backend: 'http', port: 8772, hz: 15, timeout_seconds: 90, auto_disengage_when_clear: true });
+  assert.notEqual(aDis.activation_id, aHz.activation_id, 'Changing auto_disengage_when_clear must mint a new activation_id');
+  bridge.setNativeRlMode({ active: false, backend: 'lua' });
+
+  // 2. P1: Historical manual revocation must NOT cancel a subsequent newly started survival task!
+  const task1 = bridge.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  assert.equal(task1.status, 'running');
+  now += 200;
+  bridge.exchange({
+    session: 's-r1', seq: 2, lifecycle: 'in_game',
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        revoked_activation_id: 'nrl-guard-100',
+        revoked_status: 'cancelled',
+        revoked_reason: 'Manual takeover',
+      },
+    }),
+    results: [],
+  });
+  assert.equal(bridge.tasks.jobs.get(task1.id).status, 'cancelled', 'Active task cancels on fresh guard revocation');
+  // Start a new task while Lua still carries the historical revoked_activation_id
+  const task2 = bridge.tasks.start({ type: 'gather', product: 'log', count: 2 }, 60, { combat_backend: 'lua' });
+  assert.equal(task2.status, 'running');
+  now += 200;
+  bridge.exchange({
+    session: 's-r1', seq: 3, lifecycle: 'in_game',
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        revoked_activation_id: 'nrl-guard-100',
+        revoked_status: 'cancelled',
+        revoked_reason: 'Manual takeover',
+      },
+    }),
+    results: [],
+  });
+  assert.equal(
+    bridge.tasks.jobs.get(task2.id).status,
+    'running',
+    `Historical revocation must not cancel a newly started task (reason=${bridge.tasks.jobs.get(task2.id).reason})`,
+  );
+
+  // 3. P1 (dropped_lights handoff) + P3 (record each native handoff interruption exactly once)
+  const intrCalls = [];
+  const origRecord = bridge.decisions.recordInterruption.bind(bridge.decisions);
+  bridge.decisions.recordInterruption = ev => { intrCalls.push(ev); return origRecord(ev); };
+  now += 200;
+  bridge.exchange({
+    session: 's-r1', seq: 4, lifecycle: 'in_game',
+    observation: baseObs({
+      native_rl: {
+        active: false,
+        last_receipt: {
+          seq: 1,
+          activation_id: 'nrl-guard-200',
+          handoff_reason: 'threats_cleared',
+          dropped_lights: [
+            { target_id: '901', prefab: 'lantern', x: 3.5, z: -2.0 },
+            { target_id: '50', prefab: 'torch', x: 1.0, z: 1.0 }, // already carried -> filtered out!
+          ],
+        },
+      },
+    }),
+    results: [],
+  });
+  assert.equal(intrCalls.length, 1, 'native_rl_handoff must record exactly one interruption per receipt');
+  assert.deepEqual(
+    bridge.tasks.active.memory.placed_lights,
+    [{ target_id: '901', prefab: 'lantern', x: 3.5, z: -2.0 }],
+    'Outstanding combat dropped_lights must transfer into survival placed_lights',
+  );
+  bridge.tasks.finish(bridge.tasks.active, 'cancelled', 'cleanup');
+
+  // 4. P2: Risk Advisor counts distinct native_rl.step values and resets on activation_id change.
+  const rm = {};
+  const step1High = baseObs({
+    native_rl: { active: true, activation_id: 'act-A', step: 5, last_rl_policy: { p_win: 0.1, p_death_5s: 0.6, expected_dmg_5s: 60 } },
+  });
+  assert.equal(evaluateNativeRiskAdvisor(step1High, rm).evade, false);
+  assert.equal(rm.risk_advisor_strikes, 1);
+  // Same step repeated on a fast bridge poll must NOT increment strikes!
+  assert.equal(evaluateNativeRiskAdvisor(step1High, rm).evade, false);
+  assert.equal(rm.risk_advisor_strikes, 1);
+  // New activation_id resets streak cleanly even if step number is new!
+  const actBHigh = baseObs({
+    native_rl: { active: true, activation_id: 'act-B', step: 1, last_rl_policy: { p_win: 0.1, p_death_5s: 0.6, expected_dmg_5s: 60 } },
+  });
+  assert.equal(evaluateNativeRiskAdvisor(actBHigh, rm).evade, false);
+  assert.equal(rm.risk_advisor_strikes, 1);
+  // Advancing step on same activation triggers strike 2 -> EvadeEscape!
+  const actBHigh2 = baseObs({
+    native_rl: { active: true, activation_id: 'act-B', step: 2, last_rl_policy: { p_win: 0.1, p_death_5s: 0.6, expected_dmg_5s: 60 } },
+  });
+  assert.equal(evaluateNativeRiskAdvisor(actBHigh2, rm).evade, true);
+  assert.equal(rm.risk_advisor_strikes, 2);
+
+  // 5. P2: verifyPolicyHealthForScenario checks exact specialist entry in multi-specialist /health.
+  const owSha = 'a'.repeat(64);
+  const cvSha = 'b'.repeat(64);
+  const agSha = 'c'.repeat(64);
+  const multiHealth = {
+    ok: true,
+    schema_version: 'dst_native_v1.2',
+    libdst_rl_loaded: true,
+    obs_dim: 2347,
+    mask_dim: 2250,
+    shard: 'auto',
+    checkpoint: '/tmp/models/overworld.pt',
+    checkpoint_sha256: owSha,
+    specialists: {
+      overworld: { checkpoint: '/tmp/models/overworld.pt', checkpoint_sha256: owSha },
+      caves: { checkpoint: '/tmp/models/caves.pt', checkpoint_sha256: cvSha },
+      ag: { checkpoint: '/tmp/models/ag.pt', checkpoint_sha256: agSha },
+    },
+  };
+  const agSc = resolveScenarios('ancient_guardian')[0];
+  const verAg = verifyPolicyHealthForScenario(multiHealth, agSc, '/tmp/models/ag.pt', agSha, 'ag');
+  assert.equal(verAg.specialist, 'ag');
+  assert.equal(verAg.checkpoint_sha256, agSha);
+  const cvSc = resolveScenarios('caves')[0];
+  const verCv = verifyPolicyHealthForScenario(multiHealth, cvSc, '/tmp/models/caves.pt', cvSha);
+  assert.equal(verCv.specialist, 'caves');
+  assert.equal(verCv.checkpoint_sha256, cvSha);
+  const partialHealth = { ...multiHealth, specialists: { overworld: multiHealth.specialists.overworld, caves: multiHealth.specialists.caves } };
+  assert.throws(
+    () => verifyPolicyHealthForScenario(partialHealth, agSc, '/tmp/models/ag.pt', agSha, 'ag'),
+    /does not have requested specialist "ag"/i,
+  );
+});
+
+test('Codex R1 regressions: native_rl_host.lua client ownership, target_lost, auto specialist, mob_policy, dropped_lights, guard_backend, init_failed, and snapshot isolation', async () => {
+  const { lua, lauxlib, lualib, to_luastring, to_jsstring } = fengari;
+  const L = lauxlib.luaL_newstate();
+  lualib.luaL_openlibs(L);
+  try {
+    const hostSource = await readFile(join(REPO_ROOT, 'mod/scripts/dst_mcp/native_rl_host.lua'), 'utf8');
+    lua.lua_pushstring(L, to_luastring(hostSource));
+    lua.lua_setglobal(L, to_luastring('HOST_SRC'));
+    const script = `
+local sim_t = 10.0
+local rpcs = {}
+local http_reqs = {}
+local finished_jobs = {}
+local active_job = nil
+local mob_policy = { prefabs = { beefalo = "safe" }, targets = {} }
+local lua_engine_fail = false
+
+local reusable_action = { verb = 0, move_dir = 1 }
+local reusable_rl_pol = { p_win = 0.8, p_death_5s = 0.05, expected_dmg_5s = 2.0, specialist = "overworld" }
+local reusable_verb_probs = { 0.9, 0.1 }
+local reusable_tel = { action = reusable_action, policy = { verb_probs = reusable_verb_probs } }
+
+local player = {
+  GUID = 1, prefab = "wilson", Network = {}, entity = { GetParent = function() return nil end, IsVisible = function() return true end },
+  Transform = { GetWorldPosition = function() return 0, 0, 0 end, GetRotation = function() return 0 end },
+  Physics = { GetRadius = function() return 0.5 end },
+  AnimState = { GetCurrentAnimationFrame = function() return 0 end, IsCurrentAnimation = function() return false end },
+  IsValid = function() return true end, HasTag = function(_, tg) return tg == "player" end,
+  components = { playercontroller = { locomotor = nil } },
+  LightWatcher = { IsInLight = function() return true end, GetLightValue = function() return 1.0 end },
+}
+local lantern = {
+  GUID = 55, prefab = "lantern", IsValid = function() return true end,
+  Transform = { GetWorldPosition = function() return 2.5, 0, -1.5 end },
+  HasTag = function() return false end,
+}
+local carried_lantern = false
+player.replica = {
+  health = { GetCurrent = function() return 150 end, Max = function() return 150 end },
+  hunger = { GetCurrent = function() return 150 end, Max = function() return 150 end },
+  sanity = { GetCurrent = function() return 200 end, Max = function() return 200 end },
+  inventory = {
+    GetEquips = function() return {} end,
+    GetItems = function() return carried_lantern and { lantern } or {} end,
+    GetEquippedItem = function() return nil end,
+    GetNumSlots = function() return 15 end,
+    GetActiveItem = function() return nil end,
+    IsHeavyLifting = function() return false end,
+  },
+}
+
+local function mk_mob(guid, prefab, x, targeting_player, dead)
+  local tags = { _combat = true, hostile = true }
+  if dead then tags.isdead = true end
+  return {
+    GUID = guid, prefab = prefab, Network = {},
+    entity = { GetParent = function() return nil end, IsVisible = function() return true end },
+    Transform = { GetWorldPosition = function() return x, 0, 0 end, GetRotation = function() return 0 end },
+    Physics = { GetRadius = function() return 0.5 end },
+    AnimState = { GetCurrentAnimationFrame = function() return 0 end, IsCurrentAnimation = function() return false end },
+    IsValid = function() return true end,
+    HasTag = function(_, tg) return tags[tg] == true end,
+    replica = { combat = { GetTarget = function() return targeting_player and player or nil end } },
+    _tags = tags,
+  }
+end
+
+local safe_beefalo = mk_mob(201, "beefalo", 4, true, false)
+local spider = mk_mob(202, "spider", 5, true, false)
+local world_ents = { player, safe_beefalo }
+
+GLOBAL = {
+  pcall = pcall, pairs = pairs, ipairs = ipairs, type = type, error = error,
+  tostring = tostring, tonumber = tonumber, math = math, table = table,
+  walltime = function() return sim_t end,
+  EQUIPSLOTS = { HANDS = "hands", HEAD = "head", BODY = "body" },
+  ACTIONS = { ATTACK = { code = 1, id = "ATTACK" }, DROP = { code = 5, id = "DROP" } },
+  RPC = { DirectWalking = "DirectWalking", StopWalking = "StopWalking", LeftClick = "LeftClick", DropItemFromInvTile = "DropItemFromInvTile" },
+  Ents = { [1] = player, [55] = lantern, [201] = safe_beefalo, [202] = spider },
+  ThePlayer = player,
+  TheNet = { GetSessionIdentifier = function() return "w-lua-r1" end },
+  TheWorld = {
+    meta = { session_identifier = "w-lua-r1" },
+    HasTag = function() return false end,
+    state = { isday = true, isnight = false },
+    Map = { IsPassableAtPoint = function() return true end },
+  },
+  TheSim = { FindEntities = function() return world_ents end, GetLightAtPoint = function() return 1 end },
+  CanEntitySeePoint = function() return true end,
+  TheGlobalInstance = { DoStaticPeriodicTask = function(_, _, fn) return { fn = fn, Cancel = function() end } end },
+  SendRPCToServer = function(rpc, ...) rpcs[#rpcs + 1] = { rpc = rpc, args = { ... } } end,
+  json = {
+    encode_compliant = function(t) return t.specialist or "NONE" end,
+    decode = function() return { ok = true, dispatch = { verb = 1, action_code = "ATTACK", target_guid = 201 } } end,
+  },
+}
+
+local native_rl = {}
+local host = assert(load(HOST_SRC, "@native_rl_host.lua"))()
+host.bind({
+  G = GLOBAL, session = "s-lua-r1", now = function() return sim_t end, lifecycle = function() return "in_game" end,
+  report_error = function(e) error(tostring(e)) end, stop_player = function() end,
+  finish = function(id, st, receipt, err) finished_jobs[#finished_jobs + 1] = { id = id, status = st, reason = err, receipt = receipt } end,
+  get_active = function() return active_job end,
+  get_mob_policy = function() return mob_policy end,
+  native_rl = native_rl,
+  http_url_valid = function(u) return type(u) == "string" and u:find("^http://127%.0%.0%.1:%d+/act$") ~= nil end,
+  native_rl_default_url = function() return "http://127.0.0.1:8771/act" end,
+  http_post_act = function(url, payload, cb) http_reqs[#http_reqs + 1] = { url = url, payload = payload, cb = cb } end,
+  load_native_rl_lua_engine = function()
+    if lua_engine_fail then return nil, "weights missing" end
+    return {
+      reset = function() end,
+      step_snapshot = function()
+        return {
+          ok = true,
+          action = reusable_action,
+          dispatch = { verb = 5, action_code = "DROP", src_guid = 55 },
+          rl_policy = reusable_rl_pol,
+          telemetry = reusable_tel,
+        }
+      end,
+    }
+  end,
+})
+
+-- 1. P2: Init failure emits activation-scoped failed revocation & receipt!
+lua_engine_fail = true
+native_rl.sync({ active = true, backend = "lua", activation_id = "act-fail-1" })
+assert(not native_rl.active, "failed init must not activate native_rl")
+assert(native_rl.revoked_activation_id == "act-fail-1", "failed init must set revoked_activation_id")
+assert(native_rl.revoked_status == "failed", "failed init must set revoked_status=failed")
+assert(native_rl.last_receipt and native_rl.last_receipt.handoff_reason == "init_failed", "failed init must emit init_failed receipt")
+lua_engine_fail = false
+
+-- 2. P1: mob_policy ("safe") blocks passive ambush, masks entity attackability, and blocks ATTACK RPC!
+native_rl.sync({ active = false, ambush_armed = true, backend = "http", hz = 12, url = "http://127.0.0.1:8775/act" })
+assert(native_rl.guard_backend == "http" and native_rl.guard_hz == 12 and native_rl.guard_url == "http://127.0.0.1:8775/act")
+native_rl.check_ambush()
+assert(not native_rl.active, "safe beefalo must NOT trigger passive ambush")
+local snap_safe = native_rl.build_client_snapshot(0)
+assert(#snap_safe.entities == 1 and snap_safe.entities[1].is_hostile == false and snap_safe.entities[1].primary_action ~= "ATTACK")
+
+-- 3. P2 (guard_backend applied on ambush) + P1 (bridge active=false heartbeat preserves ambush) + P1 (auto omitted) + P1 (ATTACK blocked on safe mob)
+world_ents = { player, safe_beefalo, spider }
+sim_t = sim_t + 0.2
+native_rl.check_ambush()
+assert(native_rl.active == true and native_rl.origin == "ambush")
+assert(native_rl.backend == "http" and native_rl.hz == 12 and native_rl.url == "http://127.0.0.1:8775/act", "ambush must use stored guard config")
+native_rl.sync({ active = false, ambush_armed = true, backend = "http", hz = 12 })
+assert(native_rl.active == true, "ordinary active=false bridge heartbeat must NOT stop client-owned ambush")
+sim_t = sim_t + 0.1
+native_rl.tick()
+assert(#http_reqs == 1 and http_reqs[1].payload == "NONE", "automatic specialist must be omitted from HTTP snapshot")
+http_reqs[1].cb("{}", true, 200)
+assert(#rpcs == 0, "ATTACK dispatch against policy-protected beefalo must be blocked")
+native_rl.stop("test_done")
+
+-- 4. P1 (target_lost vs targets_defeated) + P1 (bridge active=false heartbeat preserves attack job)
+active_job = { id = "job-1" }
+world_ents = { player, spider }
+native_rl.start_for_job(active_job, spider, { backend = "lua" })
+assert(native_rl.active == true and native_rl.origin == "job")
+native_rl.sync({ active = false, ambush_armed = false })
+assert(native_rl.active == true, "bridge active=false heartbeat must NOT cancel job-owned attack")
+-- Target vanishes without dying (unreplicated) -> must fail with target_lost, NOT succeed!
+GLOBAL.Ents[202] = nil
+world_ents = { player }
+sim_t = sim_t + 0.1
+native_rl.tick()
+sim_t = sim_t + 2.6
+native_rl.tick()
+assert(native_rl.active == false)
+assert(#finished_jobs == 1 and finished_jobs[1].status == "failed" and finished_jobs[1].reason == "target_lost")
+
+-- 5. P1 (dropped_lights tracked on INV_DROP & emitted in receipt) + P2 (snapshot isolation across steps)
+native_rl.sync({ active = true, backend = "lua", activation_id = "act-lua-1" })
+sim_t = sim_t + 0.1
+native_rl.tick()
+local pol1 = native_rl.last_rl_policy
+local tel1 = native_rl.last_telemetry
+-- Mutate reusable Lua runtime tables as step 2 would!
+reusable_rl_pol.p_death_5s = 0.99
+reusable_action.verb = 8
+reusable_verb_probs[1] = 0.01
+assert(pol1.p_death_5s == 0.05, "step 1 last_rl_policy must be isolated from reusable table mutation")
+assert(tel1.action.verb == 0 and tel1.policy.verb_probs[1] == 0.9, "step 1 telemetry must be isolated from reusable table mutation")
+native_rl.stop("threats_cleared")
+assert(native_rl.last_receipt.dropped_lights and #native_rl.last_receipt.dropped_lights == 1 and native_rl.last_receipt.dropped_lights[1].target_id == "55")
+return "OK"
+`;
+    const rc = lauxlib.luaL_dostring(L, to_luastring(script));
+    assert.equal(rc, lua.LUA_OK, rc === lua.LUA_OK ? undefined : to_jsstring(lua.lua_tolstring(L, -1)));
+  } finally {
+    lua.lua_close(L);
+  }
+});

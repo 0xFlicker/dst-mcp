@@ -127,7 +127,7 @@ function assertAllowedUrl(url, { allowHttpLoopback = false } = {}) {
   throw new Error(`Refusing disallowed URL scheme/host: ${url.protocol}//${url.host}`);
 }
 
-function sanitizeUrlForError(url) {
+export function sanitizeUrlForError(url) {
   return `${url.origin}${url.pathname}`;
 }
 
@@ -388,7 +388,7 @@ export async function fetchWithSafeRedirects(
   throw new Error(`Too many redirects (>${maxRedirects}) fetching ${sanitizeUrlForError(startUrl)}`);
 }
 
-async function readChunkWithTimeout(reader, controller, timeoutMs, sanitizedUrl) {
+export async function readChunkWithTimeout(reader, controller, timeoutMs, sanitizedUrl) {
   let timedOut = false;
   const timer = setTimeout(() => {
     timedOut = true;

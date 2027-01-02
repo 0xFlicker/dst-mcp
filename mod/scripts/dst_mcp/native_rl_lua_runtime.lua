@@ -1731,11 +1731,13 @@ function M.create_engine(specs_map, G, opts)
     local env = resolve_env(G)
     local policies = {}
     local sha_short = {}
+    local source_sha_short = {}
     local primary = nil
     for name, spec in env.pairs(specs_map or {}) do
         if type(spec) == "table" and spec.schema == M.SCHEMA then
             policies[name] = M.load_policy(spec, env.G)
             sha_short[name] = spec.weights_sha256 and spec.weights_sha256:sub(1, 12) or nil
+            source_sha_short[name] = spec.source_sha256 and spec.source_sha256:sub(1, 12) or nil
             if primary == nil or name == "overworld" then primary = name end
         end
     end
@@ -1840,6 +1842,7 @@ function M.create_engine(specs_map, G, opts)
         out_rl_policy.specialist = spec_name
         out_rl_policy.backend = "lua"
         out_rl_policy.weights_sha256 = sha_short[spec_name]
+        out_rl_policy.source_sha256 = source_sha_short[spec_name]
         out_rl_policy.latency_ms = lm
 
         out_tel_policy.p_win = pw

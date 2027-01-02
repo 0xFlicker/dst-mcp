@@ -64,6 +64,7 @@ export class GameBridge {
     };
     this.lastNativeRlReceipt = null;
     this.processedNativeRlReceiptSeq = 0;
+    this.processedNativeRlRevocationId = null;
     this.poiWatch = { added: new Set(), removed: new Set(), replaced: null };
     this.interests = createInterests();
     this.runContext = {
@@ -703,6 +704,11 @@ export class GameBridge {
       const liveUpdate = this.nativeRlMode.active
         && this.nativeRlMode.session === this.session
         && this.nativeRlMode.backend === cleanBackend
+        && this.nativeRlMode.port === cleanPort
+        && this.nativeRlMode.url === url
+        && this.nativeRlMode.hz === cleanHz
+        && this.nativeRlMode.timeout_seconds === cleanTimeout
+        && Boolean(this.nativeRlMode.auto_disengage_when_clear) === Boolean(auto_disengage_when_clear)
         && (!expected_activation_id || expected_activation_id === this.nativeRlMode.activation_id);
       this.nativeRlMode = {
         active: true,
@@ -1034,10 +1040,14 @@ export class GameBridge {
     const local = this.observation.local_control;
     const nativeRl = this.observation.native_rl;
     const owner = this.ownerId();
-    const nativeRlRevoked = nativeRl?.revoked_activation_id != null
-      && ((activeNativeRlId != null && nativeRl.revoked_activation_id === activeNativeRlId)
-        || (this.nativeRlMode.active && nativeRl.revoked_activation_id === this.nativeRlMode.activation_id)
-        || (this.nativeRlMode.ambush_armed && nativeRl.revoked_reason));
+    const revokedActId = nativeRl?.revoked_activation_id ?? null;
+    const isFreshNativeRevocation = revokedActId != null && revokedActId !== this.processedNativeRlRevocationId;
+    if (revokedActId != null) this.processedNativeRlRevocationId = revokedActId;
+    const nativeRlRevoked = isFreshNativeRevocation
+      && ((activeNativeRlId != null && revokedActId === activeNativeRlId)
+        || (this.nativeRlMode.active && revokedActId === this.nativeRlMode.activation_id)
+        || (previousNativeRl?.active && revokedActId === previousNativeRl.activation_id)
+        || (this.nativeRlMode.ambush_armed && String(revokedActId).startsWith('nrl-guard-')));
     if (nativeRlRevoked) {
       const failed = nativeRl.revoked_status === 'failed';
       const status = failed ? 'failed' : 'cancelled';
@@ -1154,6 +1164,7 @@ export class GameBridge {
       this.guardOwner = null;
       this.disarmNativeRlMode('session_changed', { clearAmbush: true });
       this.processedNativeRlReceiptSeq = 0;
+      this.processedNativeRlRevocationId = null;
       for (const query of this.recipeQueries.values()) query.reject(new Error('The game session changed while reading recipes.'));
       this.recipeQueries.clear();
       for (const query of this.mapPredictQueries.values()) query.reject(new Error('The game session changed during MapUNet inference.'));
@@ -1204,7 +1215,27 @@ export class GameBridge {
     if (nativeRlReceipt && Number(nativeRlReceipt.seq) > this.processedNativeRlReceiptSeq) {
       this.processedNativeRlReceiptSeq = Number(nativeRlReceipt.seq);
       this.lastNativeRlReceipt = nativeRlReceipt;
-      this.decisions.recordInterruption({ kind: 'native_rl_handoff', receipt: nativeRlReceipt });
+      if (Array.isArray(nativeRlReceipt.dropped_lights) && nativeRlReceipt.dropped_lights.length > 0 && this.tasks.active?.memory) {
+        const carriedIds = new Set(
+          (Array.isArray(observation.inventory?.items) ? observation.inventory.items : [])
+            .filter(item => item?.item_id != null)
+            .map(item => String(item.item_id)),
+        );
+        const existing = Array.isArray(this.tasks.active.memory.placed_lights)
+          ? this.tasks.active.memory.placed_lights.filter(entry => entry && !carriedIds.has(String(entry.target_id)))
+          : [];
+        const merged = [...existing];
+        for (const drop of nativeRlReceipt.dropped_lights) {
+          if (!drop || drop.target_id == null || !Number.isFinite(drop.x) || !Number.isFinite(drop.z)) continue;
+          const id = String(drop.target_id);
+          if (carriedIds.has(id)) continue;
+          const idx = merged.findIndex(entry => String(entry.target_id) === id);
+          const rec = { target_id: id, ...(drop.prefab ? { prefab: drop.prefab } : {}), x: drop.x, z: drop.z };
+          if (idx >= 0) merged.splice(idx, 1);
+          merged.push(rec);
+        }
+        this.tasks.active.memory.placed_lights = merged.slice(-4);
+      }
       this.trace({ event: 'native_rl_handoff', receipt: nativeRlReceipt });
     }
     const activeNativeRlId = this.nativeRlMode.active ? this.nativeRlMode.activation_id : null;

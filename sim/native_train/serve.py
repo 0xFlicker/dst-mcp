@@ -442,9 +442,11 @@ class NativePolicyService:
         explicit: str | None = None,
     ) -> str:
         if explicit is not None:
-            if explicit not in self.specialists:
-                raise ValueError(f"requested specialist {explicit!r} is not loaded (loaded: {sorted(self.specialists)})")
-            return explicit
+            norm = explicit.strip().lower()
+            if norm and norm != "auto":
+                if norm not in self.specialists:
+                    raise ValueError(f"requested specialist {explicit!r} is not loaded (loaded: {sorted(self.specialists)})")
+                return norm
         if len(self.specialists) == 1:
             return self.primary_specialist
         world = snapshot.get("world")
