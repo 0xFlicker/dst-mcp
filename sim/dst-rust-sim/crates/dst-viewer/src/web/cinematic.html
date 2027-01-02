@@ -3517,9 +3517,15 @@
     const nmPhase = (f0.world_env?.nightmare_phase || '').toLowerCase();
     const nmActive = nmPhase === 'wild' || nmPhase === 'warn';
     const tryAddWorldLight = (guid, prefab, x, z, anim) => {
+      const aLow = String(anim || '').toLowerCase();
+      if (prefab.startsWith('flower_cave') && /(off|withered|revive|drain|picked|picking|burnt|stump|empty|dead)/.test(aLow)) {
+        return;
+      }
+      if ((prefab === 'campfire' || prefab === 'firepit') && /(empty|idle_empty|burnt|off|extinguished|unlit|dead|stump|ash)/.test(aLow)) {
+        return;
+      }
       let spec = WORLD_LIGHT_SPECS[prefab];
       if (!spec) {
-        const aLow = String(anim || '').toLowerCase();
         if (prefab === 'lantern_lit' || (prefab === 'lantern' && (aLow.includes('on') || aLow.includes('lit')))) {
           spec = LIGHT_EQUIP.lantern;
         } else if (prefab === 'torch' && (aLow.includes('on') || aLow.includes('lit') || aLow.includes('loop'))) {
@@ -4324,7 +4330,9 @@
       const hitInfo = vfx.activeHits.get(a.guid);
       const flashAmt = hitInfo ? hitInfo.flashAmt * 0.88 : 0.0;
       const flashRgb = hitInfo?.isDamage ? [1.0, 0.24, 0.22] : [1.0, 0.96, 0.85];
-      const isEmissive = (a.prefab.includes('fire') || a.prefab.includes('flower_cave') || a.prefab.includes('fissure') || a.prefab === 'lightflier') ? 0.85 : 0.0;
+      const flowerLit = a.prefab.startsWith('flower_cave')
+        && !/(off|withered|revive|drain|picked|picking|burnt|stump|empty|dead)/.test(String(a.anim || '').toLowerCase());
+      const isEmissive = (a.prefab.includes('fire') || flowerLit || a.prefab.includes('fissure') || a.prefab === 'lightflier') ? 0.85 : 0.0;
       const isRuinsProp = (a.prefab.includes('ruins') || a.prefab.includes('pillar')) ? 1.0 : 0.0;
       const disableFootAO = (isFlying || vis.pivot[1] > 1.0 || hoverY > 0.05) ? 1.0 : 0.0;
       const isShadowTentacle = a.prefab === 'bigshadowtentacle' || a.prefab === 'shadowtentacle';

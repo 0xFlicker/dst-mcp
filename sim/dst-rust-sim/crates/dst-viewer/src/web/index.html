@@ -1635,11 +1635,15 @@
       return isFireStructure ? 6.5 : 4.5;
     }
 
-    // Naturally glowing world entities (unless picked/burnt).
-    if (/(picked|burnt|stump|empty|dead)/.test(stateStr) || tags.includes('burnt')) return 0;
-    if (name === 'flower_cave') return 3.2;
-    if (name === 'flower_cave_double') return 4.0;
-    if (name === 'flower_cave_triple') return 4.8;
+    // Naturally glowing world entities (unless off/recharging/picked/burnt).
+    if (/(picked|picking|burnt|stump|empty|dead)/.test(stateStr) || tags.includes('burnt')) return 0;
+    if (name.startsWith('flower_cave')) {
+      if (/(off|withered|revive|drain)/.test(stateStr)) return 0;
+      if (name === 'flower_cave') return 3.2;
+      if (name === 'flower_cave_double') return 4.0;
+      if (name === 'flower_cave_triple') return 4.8;
+      return 2.0;
+    }
     if (name === 'ancient_altar' || name === 'ancient_altar_broken') return 3.5;
     if (name.startsWith('mushtree_')) return 2.2;
     if (name === 'fireflies') return 2.5;
