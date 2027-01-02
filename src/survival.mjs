@@ -111,8 +111,8 @@ export function canRlEngageThreat(observation, entity, { proactive = false } = {
   }
   return true;
 }
-const useNativeRl = memory => memory?.combat_backend === 'native_lua' || memory?.combat_backend === 'native_cuda';
-const useRlCombat = memory => memory?.combat_backend === 'rl' || memory?.combat_backend === 'lua' || useNativeRl(memory);
+const useNativeRl = memory => memory?.combat_backend === 'lua' || memory?.combat_backend === 'http' || memory?.combat_backend === 'cuda';
+const useRlCombat = useNativeRl;
 
 /**
  * Actor-Side Risk Advisor feedback evaluator for `dst_native_v1.2`.
@@ -1399,51 +1399,13 @@ function planSurvivalStep(observation, goal, memory = {}) {
         reason,
         combat_target: targetId,
         native_rl_mode: {
-          backend: memory.combat_backend === 'native_lua' ? 'lua' : 'http',
+          backend: memory.combat_backend === 'lua' ? 'lua' : 'http',
           specialist: isAg ? 'ag' : 'auto',
           task_mode: taskMode,
           target_ids: targetIds,
           waypoint,
         },
       };
-    }
-    // When legacy RL combat backend is active, hand off general tactical combat directly to combat_rl.
-    if (rlCombat && target.prefab !== 'minotaur' && !['butterfly', 'mole'].includes(target.prefab) && !isOrdinaryMonkey(target)) {
-      const engaging = actionableThreats(observation).filter(t => t.prefab !== 'minotaur' && !isOrdinaryMonkey(t) && validPoint(t)
-        && distance(observation.player, t) <= 16 && (t.targeting_player === true || t.attacking === true));
-      const mode = engaging.length > 1 ? 'clear_hostiles'
-        : (opponent && String(opponent.target_id) === targetId && goal.type !== 'hunt') ? 'defend_only'
-        : 'engage_target';
-      const targetIds = mode === 'clear_hostiles'
-        ? [...new Set([targetId, ...engaging.map(t => String(t.target_id))])].slice(0, 16)
-        : [targetId];
-      const wantUrgent = ['meat', 'pigskin'];
-      const optionalCandidates = [
-        'monstermeat', 'smallmeat', 'silk', 'spidergland', 'gears', 'nightmarefuel',
-        'houndstooth', 'redgem', 'bluegem', 'purplegem', 'goldnugget', 'batwing',
-        'froglegs', 'stinger', 'honey', 'beefalowool', 'horn', 'slurtleslime',
-        'twigs', 'cutgrass', 'flint', 'log', 'rocks', 'lightbulb', 'wormlight_lesser', 'panflute',
-      ];
-      const wantOptional = [];
-      const addOptional = prefab => {
-        if (!prefab || wantUrgent.includes(prefab) || wantOptional.includes(prefab)) return;
-        if (wantOptional.length < 32) wantOptional.push(prefab);
-      };
-      if (['gather', 'hunt', 'forage_near_stairs'].includes(goal.type) && goal.product) addOptional(goal.product);
-      for (const prefab of optionalCandidates) {
-        if (belowStandingLimit(memory.standing_orders, prefab, count(observation, prefab))) addOptional(prefab);
-      }
-      const lootMode = wantOptional.length > 0 ? 'wanted' : 'urgent_only';
-      return issue('attack', { target_id: targetId, backend: memory.combat_backend === 'lua' ? 'lua' : 'rl' }, reason, {
-        combat_target: targetId,
-        combat_mode: {
-          mode,
-          target_ids: targetIds,
-          loot_mode: lootMode,
-          want_loot_urgent: wantUrgent,
-          want_loot_optional: wantOptional,
-        },
-      });
     }
     const weapons = target.prefab === 'mole' ? ['hambat','spear','axe','pickaxe'] : ['hambat','spear','axe','pickaxe','hammer'];
     const weapon = weapons.map(availableWorkTool).find(Boolean);
@@ -1513,7 +1475,7 @@ function planSurvivalStep(observation, goal, memory = {}) {
     }
     if (useNativeRl(memory) && validPoint(observation.player) && validPoint(route)) {
       extra.native_rl_mode = {
-        backend: memory.combat_backend === 'native_lua' ? 'lua' : 'http',
+        backend: memory.combat_backend === 'lua' ? 'lua' : 'http',
         specialist: target.prefab === 'minotaur' ? 'ag' : 'auto',
         task_mode: 'evade_escape',
         waypoint: [route.x, route.z],
@@ -1524,14 +1486,6 @@ function planSurvivalStep(observation, goal, memory = {}) {
         reason: `Native RL EvadeEscape from ${target.prefab} toward revealed exit.`,
         ...extra,
       };
-    }
-    if (rlCombat && validPoint(observation.player) && validPoint(route)) {
-      const fdx = route.x - observation.player.x;
-      const fdz = route.z - observation.player.z;
-      const fnorm = Math.hypot(fdx, fdz);
-      if (fnorm > 1e-6) {
-        extra.combat_mode = { mode: 'evade_and_escape', flee_bearing: { x: fdx / fnorm, z: fdz / fnorm }, loot_mode: 'none' };
-      }
     }
     return issue('move_to', { x: route.x, z: route.z },
       `Escape the still-observed ${target.prefab} along an outward route; resume the objective after clearance.`,

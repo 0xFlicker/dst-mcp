@@ -29,18 +29,15 @@ async function fixture(t, platform) {
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'control.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'catalog_data.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ruins_actions.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_host.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_host.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'native_rl_host.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'native_rl_lua_runtime.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'native_rl_overworld_weights.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'native_rl_caves_weights.lua'), 'return {}\n');
+  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'native_rl_ag_weights.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'recorder.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'boss_router.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_map_oracle.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ui_combat_hud.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_lua_runtime.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_surface_weights.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'combat_caves_weights.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_lua_runtime.lua'), 'return {}\n');
-  await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'ag_lua_weights.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'map_unet_client.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'map_unet_surface.lua'), 'return {}\n');
   await writeFile(join(sourceDir, 'scripts', 'dst_mcp', 'map_unet_caves.lua'), 'return {}\n');
@@ -69,18 +66,15 @@ for (const platform of ['win32', 'darwin']) {
       join('scripts', 'dst_mcp', 'control.lua'),
       join('scripts', 'dst_mcp', 'catalog_data.lua'),
       join('scripts', 'dst_mcp', 'ruins_actions.lua'),
-      join('scripts', 'dst_mcp', 'ag_host.lua'),
-      join('scripts', 'dst_mcp', 'combat_host.lua'),
       join('scripts', 'dst_mcp', 'native_rl_host.lua'),
+      join('scripts', 'dst_mcp', 'native_rl_lua_runtime.lua'),
+      join('scripts', 'dst_mcp', 'native_rl_overworld_weights.lua'),
+      join('scripts', 'dst_mcp', 'native_rl_caves_weights.lua'),
+      join('scripts', 'dst_mcp', 'native_rl_ag_weights.lua'),
       join('scripts', 'dst_mcp', 'recorder.lua'),
       join('scripts', 'dst_mcp', 'boss_router.lua'),
       join('scripts', 'dst_mcp', 'ui_map_oracle.lua'),
       join('scripts', 'dst_mcp', 'ui_combat_hud.lua'),
-      join('scripts', 'dst_mcp', 'combat_lua_runtime.lua'),
-      join('scripts', 'dst_mcp', 'combat_surface_weights.lua'),
-      join('scripts', 'dst_mcp', 'combat_caves_weights.lua'),
-      join('scripts', 'dst_mcp', 'ag_lua_runtime.lua'),
-      join('scripts', 'dst_mcp', 'ag_lua_weights.lua'),
       join('scripts', 'dst_mcp', 'map_unet_client.lua'),
       join('scripts', 'dst_mcp', 'map_unet_surface.lua'),
       join('scripts', 'dst_mcp', 'map_unet_caves.lua'),

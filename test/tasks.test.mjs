@@ -4,7 +4,7 @@ import { GameBridge } from '../src/bridge.mjs';
 
 function observed(overrides = {}) {
   return {
-    lifecycle: 'in_game', player: { x: 0, z: 0, busy: false, controls_enabled: true,
+    lifecycle: 'in_game', player: { x: 0, z: 0, busy: false, controls_enabled: true, movement_prediction: false,
       health: { current: 150 }, hunger: { current: 100 } },
     world: { day: 1, phase: 'day', time_to_night: 300 },
     inventory: { counts: { torch: 1 }, items: [{ item_id: '10', prefab: 'torch', count: 1, location: 'inventory', percent: 1 }], equipped: {} },
@@ -207,19 +207,19 @@ test('a hunting walk yields to armor preparation and reacquires the bird after s
     const stop = exchange(frame).command;
     assert.deepEqual([stop.verb,stop.args], ['stop',{action_id:walk.id}]);
     frame.targets = present ? [{...bird,target_id:'fresh'}] : [];
-    const next = exchange(frame,[{id:walk.id,status:'cancelled'},
-      {id:stop.id,status:'succeeded',result:{owner_retained:true}}]).command;
+    const reply = exchange(frame,[{id:walk.id,status:'cancelled'},
+      {id:stop.id,status:'succeeded',result:{owner_retained:true}}]);
     if (present) {
-      assert.equal(next.verb, 'attack');
-      assert.equal(next.args.target_id, 'fresh');
-      assert.equal(next.args.backend, 'lua');
-      assert.equal(next.args.mode, 'engage_target');
-    } else assert.equal(next.verb, 'move_to');
+      assert.equal(reply.native_rl_mode.active, true);
+      assert.equal(reply.native_rl_mode.backend, 'lua');
+      assert.equal(reply.native_rl_mode.task_mode, 4);
+      assert.deepEqual(reply.native_rl_mode.target_ids, ['fresh']);
+    } else assert.equal(reply.command.verb, 'move_to');
     assert.deepEqual(b.tasks.active.memory.failed_moves, []);
   }
 });
 
-test('tallbird recovery stays inside its native encounter without blacklisting or duplicate attacks', () => {
+test('tallbird recovery stays inside its native_rl encounter without blacklisting or duplicate re-arming', () => {
   const { b, exchange, advance } = harness();
   const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };
   const bird = { target_id: 'bird', prefab: 'tallbird', attackable: true, targeting_player: true, x: 0, z: -1.8, distance: 1.8 };
@@ -228,27 +228,30 @@ test('tallbird recovery stays inside its native encounter without blacklisting o
   frame.inventory.equipped.hands = axe;
   exchange(frame);
   const task = b.tasks.start({ type: 'hunt', product: 'meat', count: 2 });
-  const attack = exchange(frame).command;
-  assert.equal(attack.verb, 'attack');
-  for (const phase of ['bait', 'recover', 'dodge', 'counter', 'recover']) {
+  const armed = exchange(frame).native_rl_mode;
+  assert.equal(armed.active, true);
+  assert.equal(armed.backend, 'lua');
+  assert.equal(armed.task_mode, 4);
+  assert.deepEqual(armed.target_ids, ['bird']);
+  for (let step = 1; step <= 5; step++) {
     advance(1000);
-    frame.local_control = { owner_id: task.id, encounter: { active: true, target_id: 'bird', phase } };
-    frame.active_command = { id: attack.id, combat: { phase, observed_swings: 6, dodges: 3 } };
-    assert.equal(exchange(frame).command.id, attack.id);
+    frame.native_rl = { active: true, backend: 'lua', activation_id: armed.activation_id, step };
+    const tick = exchange(frame);
+    assert.equal(tick.native_rl_mode.active, true);
+    assert.equal(tick.native_rl_mode.activation_id, armed.activation_id);
     assert.equal(b.tasks.status(task.id).steps, 0);
     assert.deepEqual(b.tasks.active.memory.failed_targets, []);
   }
-  frame.local_control = { owner_id: task.id, encounter: null };
+  frame.native_rl = { active: false, backend: 'lua', last_receipt: { seq: 1, activation_id: armed.activation_id, handoff_reason: 'targets_defeated' } };
   frame.threats = [];
   frame.targets = [];
   frame.inventory.counts.meat = 2;
-  exchange(frame, [{ id: attack.id, status: 'succeeded', result: { killed: true, outcome: 'killed' } }]);
+  exchange(frame);
   assert.equal(b.tasks.status(task.id).status, 'succeeded');
-  assert.equal(b.tasks.status(task.id).recent_actions.length, 1);
 });
 
 for (const prefab of ['spider_warrior', 'hound', 'firehound', 'icehound', 'pigman']) {
-  test(`a targeting ${prefab} is handled by native combat without abandoning the resource task`, () => {
+  test(`a targeting ${prefab} is handled by native_rl combat without abandoning the resource task`, () => {
     const { b, exchange } = harness();
     const frame = observed();
     const spear = { item_id: 'spear', prefab: 'spear', count: 1, location: 'equipped', equipped: 'hands' };
@@ -257,17 +260,19 @@ for (const prefab of ['spider_warrior', 'hound', 'firehound', 'icehound', 'pigma
     frame.threats = [{ target_id: 'opponent', prefab, attackable: true, targeting_player: true, x: 4, z: 0, distance: 4 }];
     exchange(frame);
     const task = start(b);
-    const attack = exchange(frame).command;
-    assert.equal(attack.verb, 'attack');
-    assert.equal(attack.args.target_id, 'opponent');
-    assert.equal(attack.args.backend, 'lua');
-    assert.equal(attack.args.hz, 15);
-    assert.equal(attack.args.mode, 'defend_only');
+    const armed = exchange(frame).native_rl_mode;
+    assert.equal(armed.active, true);
+    assert.equal(armed.backend, 'lua');
+    assert.equal(armed.hz, 10);
+    assert.equal(armed.task_mode, 1);
+    assert.deepEqual(armed.target_ids, ['opponent']);
     assert.equal(b.tasks.status(task.id).emergency_retreat, false);
     frame.player.health.current = 12;
-    assert.equal(exchange(frame).command.id, attack.id);
+    frame.native_rl = { active: true, backend: 'lua', activation_id: armed.activation_id, step: 3 };
+    assert.equal(exchange(frame).native_rl_mode.activation_id, armed.activation_id);
     frame.threats = [];
-    assert.equal(exchange(frame, [{ id: attack.id, status: 'succeeded', result: { killed: true, prefab } }]).command.verb, 'harvest');
+    frame.native_rl = { active: false, backend: 'lua', last_receipt: { seq: 1, activation_id: armed.activation_id, handoff_reason: 'threats_cleared' } };
+    assert.equal(exchange(frame).command.verb, 'harvest');
     assert.equal(b.tasks.status(task.id).status, 'running');
   });
 }
@@ -333,22 +338,21 @@ test('task deadline during explicit combat requests disengagement before termina
   frame.inventory.equipped.hands = axe;
   exchange(frame);
   const task = b.tasks.start({ type: 'gather', product: 'cutgrass', count: 1 }, 30);
-  const attack = exchange(frame).command;
-  assert.equal(attack.verb, 'attack');
-  frame.local_control = { owner_id: task.id, encounter: { active: true, phase: 'counter', target_id: 'spider' } };
+  const armed = exchange(frame).native_rl_mode;
+  assert.equal(armed.active, true);
+  frame.native_rl = { active: true, backend: 'lua', activation_id: armed.activation_id };
   advance(31000);
   const response = exchange(frame);
   assert.equal(response.control.intent, 'disengage');
   assert.equal(b.tasks.status(task.id).status, 'running');
-  assert.equal(b.action(attack.id).status, 'running');
-  frame.local_control.encounter = null;
+  frame.native_rl = { active: false, backend: 'lua', last_receipt: { seq: 1, activation_id: armed.activation_id, handoff_reason: 'disengaged' } };
   frame.threats = [];
-  const cleared = exchange(frame, [{ id: attack.id, status: 'failed', result: { outcome: 'disengaged' }, error: 'Safe disengagement complete.' }]);
+  const cleared = exchange(frame);
   assert.equal(b.tasks.status(task.id).failure_kind, 'deadline');
   assert.equal(cleared.command.verb, 'stop');
 });
 
-test('a native controller fault terminates the task visibly without blacklisting its opponent', () => {
+test('a native_rl controller fault terminates the task visibly without blacklisting its opponent', () => {
   const { b, exchange } = harness();
   const frame = observed({ threats: [{ target_id: 'spider', prefab: 'spider', attackable: true, targeting_player: true, x: 2, z: 0, distance: 2 }] });
   const axe = { item_id: 'axe', prefab: 'axe', count: 1, location: 'equipped', equipped: 'hands' };
@@ -356,8 +360,10 @@ test('a native controller fault terminates the task visibly without blacklisting
   frame.inventory.equipped.hands = axe;
   exchange(frame);
   const task = start(b);
-  const attack = exchange(frame).command;
-  exchange(frame, [{ id: attack.id, status: 'failed', result: { outcome: 'fault' }, error: 'Replica unavailable.' }]);
+  const armed = exchange(frame).native_rl_mode;
+  assert.equal(armed.active, true);
+  frame.native_rl = { active: false, revoked_activation_id: armed.activation_id, revoked_status: 'failed', revoked_reason: 'Replica unavailable.' };
+  exchange(frame);
   assert.equal(b.tasks.status(task.id).failure_kind, 'fatal');
   assert.match(b.tasks.status(task.id).reason, /Replica unavailable/);
   assert.deepEqual(b.tasks.jobs.get(task.id).memory.failed_targets, []);
@@ -1224,13 +1230,13 @@ test('a blocked cave scout resumes after a pursuing shadow moves without a manua
   assert.match(b.tasks.status(job.id).reason,/safe opening/);
   state.exploration_points=[{x:-4,z:0,passable:true}];
   const escapeReply=exchange(state);
-  assert.equal(escapeReply.combat_mode.active, true);
-  assert.equal(escapeReply.combat_mode.mode, 'evade_and_escape');
-  assert.equal(escapeReply.combat_mode.backend, 'lua');
+  assert.equal(escapeReply.native_rl_mode.active, true);
+  assert.equal(escapeReply.native_rl_mode.task_mode, 2);
+  assert.equal(escapeReply.native_rl_mode.backend, 'lua');
   state.player.x=-4;
   state.threats=[];
   state.structures=[{prefab:'lichen',target_id:'plant',x:-9,z:0}];
-  state.combat_rl={active:false,backend:'lua',last_receipt:{receipt_seq:1,activation_id:escapeReply.combat_mode.activation_id,outcome:'escaped',handoff_reason:'pursuit_dropped'}};
+  state.native_rl={active:false,backend:'lua',last_receipt:{seq:1,activation_id:escapeReply.native_rl_mode.activation_id,handoff_reason:'pursuit_dropped'}};
   exchange(state);
   assert.equal(b.tasks.status(job.id).status,'succeeded');
   assert.equal(b.tasks.status(job.id).plan.target.target_id,'plant');

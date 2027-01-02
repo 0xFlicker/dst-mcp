@@ -478,13 +478,13 @@ test('behavior-runner resolves trace.latest.json and scores full AG expedition m
   await mkdir(join(dir, 'traces'), { recursive: true });
   const rotatedPath = join(dir, 'traces', 'pilot-01.jsonl');
   const at = ms => new Date(Date.UTC(2026, 11, 29) + ms).toISOString();
-  const obs = (ms, { day = 1, time = 0.1, shard = 'surface', session = 's1', hp = 150, hunger = 120, in_light = true, counts = {}, terrain = {}, structures = [], mobs = [], rl_policy = null } = {}) => ({
+  const obs = (ms, { day = 1, time = 0.1, shard = 'surface', session = 's1', hp = 150, hunger = 120, in_light = true, counts = {}, terrain = {}, structures = [], mobs = [], native_rl = null } = {}) => ({
     at: at(ms), event: 'observation', session, lifecycle: 'in_game',
     observation: {
       world: { day, time, phase: 'day', shard, id: `${shard}-secret-world` },
       player: { name: 'secret-player', x: 10, z: 10, health: { current: hp }, hunger: { current: hunger }, sanity: { current: 150 }, controls_enabled: true, in_light },
       inventory: { counts, items: Object.entries(counts).map(([prefab, count]) => ({ item_id: 'secret', prefab, count, location: 'inventory' })) },
-      terrain, structures, mobs, ...(rl_policy ? { rl_policy } : {}),
+      terrain, structures, mobs, ...(native_rl ? { native_rl } : {}),
     },
   });
   const rows = [
@@ -496,9 +496,9 @@ test('behavior-runner resolves trace.latest.json and scores full AG expedition m
     obs(1600, { day: 4, shard: 'caves', session: 's2', terrain: { terrain_type: 'TILES' }, structures: [{ prefab: 'ancient_altar' }], counts: { yellowamulet: 1, ruins_bat: 1, lantern: 1, footballhat: 1 } }),
     obs(2100, { day: 5, shard: 'caves', session: 's2', terrain: { terrain_type: 'BRICK' }, structures: [{ prefab: 'dropperweb' }], hunger: 10, in_light: false, hp: 130 }),
     obs(2600, { day: 5, shard: 'caves', session: 's2', mobs: [{ prefab: 'minotaur', target_id: 'boss', dead: false, guardian_approach: true }], hp: 110 }),
-    { at: at(2700), event: 'rl_policy', rl_policy: { active: true } },
-    obs(3100, { day: 6, shard: 'caves', session: 's2', rl_policy: { active: true }, mobs: [{ prefab: 'minotaur', target_id: 'boss', dead: false, guardian_approach: true }] }),
-    { at: at(3400), event: 'rl_policy_handoff', receipt: { reason: 'guardian_killed', outcome: 'won' } },
+    { at: at(2700), event: 'native_rl_mode', native_rl_mode: { active: true, specialist: 'ag' } },
+    obs(3100, { day: 6, shard: 'caves', session: 's2', native_rl: { active: true, specialist: 'ag' }, mobs: [{ prefab: 'minotaur', target_id: 'boss', dead: false, guardian_approach: true }] }),
+    { at: at(3400), event: 'native_rl_handoff', receipt: { handoff_reason: 'guardian_killed', outcome: 'won' } },
     obs(3600, { day: 6, shard: 'caves', session: 's2', counts: { minotaurhorn: 1 }, structures: [{ prefab: 'minotaurchest', opened: false }] }),
     { at: at(3700), event: 'command', id: 'loot-1', verb: 'loot_container', args: { target_id: 'secret-chest' } },
     { at: at(3800), event: 'action_result', action: { id: 'loot-1', verb: 'loot_container', status: 'succeeded', result: { prefab: 'minotaurchest', looted: [{ prefab: 'yellowstaff', count: 1 }, { prefab: 'ruinshat', count: 1 }] } } },

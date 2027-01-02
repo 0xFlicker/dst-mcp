@@ -16,8 +16,8 @@ const mobPolicy = z.strictObject({
 });
 const collection = {
   mob_policy: mobPolicy.optional(),
-  combat_backend: z.enum(['lua', 'rl', 'native_lua', 'native_cuda']).optional()
-    .describe('Combat backend for survival encounters ("native_lua" runs distilled zero-HTTP dst_native_v1.2 pure-Lua inference; "native_cuda" routes Overworld/Caves/AG to local CUDA serve.py on 127.0.0.1:8771; legacy "lua"/"rl" remain until Phase 5 removal).'),
+  combat_backend: z.enum(['lua', 'http', 'cuda']).optional()
+    .describe('Combat backend for survival encounters ("lua" runs distilled zero-HTTP dst_native_v1.2 pure-Lua inference; "http"/"cuda" routes Overworld/Caves/AG to local CUDA serve.py on 127.0.0.1:8771).'),
   standing_orders: z.strictObject(Object.fromEntries(products.map(product => [product, limit.optional()])))
     .describe(`Nearby stock ceilings. Zero disables incidental collection. Unlimited keeps collecting while room permits. Defaults: ${JSON.stringify(defaultStandingOrders)}.`).optional(),
   sources: z.strictObject({ pighead: z.boolean().optional(), pighouse: z.boolean().optional(),
@@ -71,7 +71,7 @@ const goal = z.discriminatedUnion('type', [...shoppingGoals,
     x: coordinate.optional(),
     z: coordinate.optional(),
     on_guardian: z.enum(['stop', 'handoff']).optional()
-      .describe('Action on living Guardian sighting: "stop" (default paired-save stop) or "handoff" (finish succeeded with handoff_ready=true for dst_rl_policy).'),
+      .describe('Action on living Guardian sighting: "stop" (default paired-save stop) or "handoff" (finish succeeded with handoff_ready=true for dst_native_rl_mode).'),
     guardian_handoff: z.boolean().optional()
       .describe('Boolean alias for on_guardian="handoff".'),
   })
@@ -102,14 +102,12 @@ async function waitForStatus(bridge, read, waitMs, { hpThreshold = 50 } = {}) {
   }
   const initialSession = bridge.session;
   const initialShard = bridge.observation?.world?.shard ?? null;
-  const initialCombatSeq = bridge.lastCombatRlReceipt?.receipt_seq ?? 0;
-  const initialRlSeq = bridge.lastRlPolicyReceipt?.receipt_seq ?? bridge.observation?.rl_policy?.last_receipt?.receipt_seq ?? 0;
+  const initialNativeSeq = Number(bridge.lastNativeRlReceipt?.seq ?? bridge.observation?.native_rl?.last_receipt?.seq ?? 0);
   const initialAg = hasLivingAg(bridge.observation) || value?.guardian_sighted?.sighted === true;
   const initialHp = bridge.observation?.player?.health?.current;
   const initialBlocked = blockedMilestones(value);
   const initialRevokedOwner = bridge.observation?.local_control?.revoked_owner_id ?? null;
-  const initialRevokedCombat = bridge.observation?.combat_rl?.revoked_activation_id ?? null;
-  const initialRevokedRl = bridge.observation?.rl_policy?.revoked_activation_id ?? null;
+  const initialRevokedNative = bridge.observation?.native_rl?.revoked_activation_id ?? null;
 
   while (Date.now() < deadline) {
     await new Promise(resolve => setTimeout(resolve, 50));
@@ -132,11 +130,9 @@ async function waitForStatus(bridge, read, waitMs, { hpThreshold = 50 } = {}) {
       return { value, wakeReason: 'player_died' };
     }
     const curRevokedOwner = obs?.local_control?.revoked_owner_id ?? null;
-    const curRevokedCombat = obs?.combat_rl?.revoked_activation_id ?? null;
-    const curRevokedRl = obs?.rl_policy?.revoked_activation_id ?? null;
+    const curRevokedNative = obs?.native_rl?.revoked_activation_id ?? null;
     if ((curRevokedOwner && curRevokedOwner !== initialRevokedOwner)
-      || (curRevokedCombat && curRevokedCombat !== initialRevokedCombat)
-      || (curRevokedRl && curRevokedRl !== initialRevokedRl)) {
+      || (curRevokedNative && curRevokedNative !== initialRevokedNative)) {
       return { value, wakeReason: 'control_revoked' };
     }
     if ((initialSession && bridge.session !== initialSession)
@@ -146,12 +142,9 @@ async function waitForStatus(bridge, read, waitMs, { hpThreshold = 50 } = {}) {
     if (!initialAg && (hasLivingAg(obs) || value?.guardian_sighted?.sighted === true)) {
       return { value, wakeReason: 'ag_sighted' };
     }
-    if ((bridge.lastCombatRlReceipt?.receipt_seq ?? 0) > initialCombatSeq) {
-      return { value, wakeReason: 'combat_receipt' };
-    }
-    const curRlSeq = bridge.lastRlPolicyReceipt?.receipt_seq ?? obs?.rl_policy?.last_receipt?.receipt_seq ?? 0;
-    if (curRlSeq > initialRlSeq) {
-      return { value, wakeReason: 'rl_policy_receipt' };
+    const curNativeSeq = Number(bridge.lastNativeRlReceipt?.seq ?? obs?.native_rl?.last_receipt?.seq ?? 0);
+    if (curNativeSeq > initialNativeSeq) {
+      return { value, wakeReason: 'native_rl_receipt' };
     }
     const curHp = obs?.player?.health?.current;
     if (Number.isFinite(curHp) && curHp <= hpThreshold
@@ -313,53 +306,9 @@ export function createMcp(bridge) {
     hz: z.number().int().min(5).max(30).default(20),
     schema: z.enum(['arena', 'combat', 'expedition']).optional().describe('Expedition combines passive arena frames and inputs with a separate world and inventory timeline.'),
   }, args => bridge.setDemoRecord(args));
-  register('dst_rl_policy', 'Toggle the live RL arena policy executor in modmain.lua (Ancient Guardian specialist). Defaults to zero-IPC 15 Hz pure-Lua int8 RK inference in-client ("lua"); supports optional loopback Python HTTP override ("rl" on 127.0.0.1:<port>/act, default 10 Hz). Supersedes idle cave guard/ambush atomically with atomic_handoff=true.', {
-    active: z.boolean(),
-    backend: z.enum(['lua', 'rl']).optional().describe('Execution backend: "lua" (default, zero-IPC 15 Hz pure-Lua int8 RK in-client) or "rl" (HTTP 127.0.0.1:<port>/act).'),
-    port: z.number().int().min(1024).max(65535).default(8767),
-    hz: z.number().int().min(5).max(20).optional().describe('Policy tick rate (defaults to 15 Hz for "lua", 10 Hz for "rl").'),
-    expected_session: z.string().min(1).max(128).optional(),
-    atomic_handoff: z.boolean().optional().describe('Explicitly request atomic handoff from idle combat defense on the same Lua tick.'),
-    decision: inlineDecision.optional(),
-  }, ({ decision, ...args }) => {
-    const res = bridge.setRlPolicy(args);
-    let decisionId = null;
-    if (decision) {
-      if (args.active && res.activation_id) {
-        decisionId = bridge.recordInlineDecision({ refType: 'rl_policy', refId: res.activation_id, tool: 'dst_rl_policy', args, decision });
-      } else {
-        decisionId = bridge.logDecision({ ...decision, chosen: `dst_rl_policy(active=${args.active})`, tag: 'rl_policy' }).decision_id;
-      }
-    }
-    return { ...res, ...(decisionId ? { decision_id: decisionId } : {}) };
-  });
-  register('dst_combat_mode', 'Configure or engage the unified general RL combat module (combat_rl combat_v2: default zero-IPC 15 Hz pure-Lua "lua" or HTTP "rl" on 127.0.0.1:8769, separate from AG specialist dst_rl_policy on 8767). Supports goal-conditioned modes (engage_target, clear_hostiles, defend_only, evade_and_escape), abstract equipment/crafting, in-combat loot pickup policies (loot_mode, want_loot_urgent, want_loot_optional), max_hits_abort, switching combat_backend ("lua" | "rl"), and arming the thin client-side ambush trigger with structured handoff receipts.', {
-    active: z.boolean(),
-    mode: z.enum(['engage_target', 'clear_hostiles', 'defend_only', 'evade_and_escape']).optional(),
-    target_ids: z.array(entity).max(16).optional(),
-    flee_bearing: z.union([
-      z.number().finite().min(0).max(360),
-      z.object({ x: z.number().finite(), z: z.number().finite() }),
-    ]).optional(),
-    allow_heal: z.boolean().optional(),
-    allow_craft: z.boolean().optional(),
-    allow_panflute: z.boolean().optional(),
-    preserve_backpack: z.boolean().optional(),
-    loot_mode: z.enum(['none', 'urgent_only', 'wanted', 'all_drops']).optional(),
-    want_loot_urgent: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(16).optional(),
-    want_loot_optional: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(32).optional(),
-    max_hits_abort: z.number().int().min(1).max(100).nullable().optional(),
-    timeout_seconds: z.number().int().min(5).max(600).optional(),
-    combat_backend: z.enum(['lua', 'rl']).optional(),
-    ambush_armed: z.boolean().optional(),
-    port: z.number().int().min(1024).max(65535).default(8769),
-    hz: z.number().int().min(5).max(20).optional(),
-    expected_session: z.string().min(1).max(128).optional(),
-    expected_activation_id: z.string().min(1).max(128).optional(),
-  }, args => bridge.setCombatMode(args));
   register('dst_native_rl_mode', 'Toggle the zero-cheat DST Native RL v1.2 live client host. Supports both distilled pure-Lua inference (backend="lua", zero HTTP) and local full-size CUDA policy serving (backend="http"|"cuda" on 127.0.0.1:8771/act backed by libdst_rl). Routes Overworld, Caves, and Ancient Guardian specialists on strictly client-visible state with Lag Compensation OFF and reports Risk Advisor telemetry (p_win, p_death_5s, expected_dmg_5s).', {
     active: z.boolean(),
-    backend: z.enum(['lua', 'http', 'cuda']).default('http'),
+    backend: z.enum(['lua', 'http', 'cuda']).default('lua'),
     specialist: z.enum(['auto', 'overworld', 'caves', 'ag']).default('auto'),
     port: z.number().int().min(1024).max(65535).default(8771),
     url: z.string().regex(/^http:\/\/127\.0\.0\.1:\d+\/act$/).optional(),
@@ -367,16 +316,30 @@ export function createMcp(bridge) {
     task_mode: z.union([
       z.number().int().min(0).max(4),
       z.enum(['fight_clear', 'defend_only', 'evade_escape', 'forage_survive', 'target_mobs']),
-    ]).default('forage_survive'),
+    ]).default('fight_clear'),
     waypoint: z.union([
       z.tuple([coordinate, coordinate]),
       z.object({ x: coordinate, z: coordinate }),
     ]).nullable().optional(),
     target_ids: z.array(entity).max(16).optional(),
+    ambush_armed: z.boolean().optional(),
+    auto_disengage_when_clear: z.boolean().optional(),
     timeout_seconds: z.number().int().min(5).max(600).default(180),
     expected_session: z.string().min(1).max(128).optional(),
     expected_activation_id: z.string().min(1).max(128).optional(),
-  }, args => bridge.setNativeRlMode(args));
+    decision: inlineDecision.optional(),
+  }, ({ decision, ...args }) => {
+    const res = bridge.setNativeRlMode(args);
+    let decisionId = null;
+    if (decision) {
+      if (args.active && res.activation_id) {
+        decisionId = bridge.recordInlineDecision({ refType: 'native_rl', refId: res.activation_id, tool: 'dst_native_rl_mode', args, decision });
+      } else {
+        decisionId = bridge.logDecision({ ...decision, chosen: `dst_native_rl_mode(active=${args.active})`, tag: 'native_rl' }).decision_id;
+      }
+    }
+    return { ...res, ...(decisionId ? { decision_id: decisionId } : {}) };
+  });
   register('dst_join', 'Join the local development game from the authenticated main menu. Completion requires actual character selection or gameplay.', {
     host: z.enum(['127.0.0.1', 'localhost']).default('127.0.0.1'),
     port: z.number().int().min(1).max(65535).default(10999), password: z.string().max(128).optional(),
@@ -471,18 +434,12 @@ export function createMcp(bridge) {
   register('dst_feed_beefalo', 'Offer one carried cut grass to a nearby observed Beefalo through the native action. Requires the grass count to fall by one. Check the animal’s movement separately before attempting to separate it from the herd.', {
     target_id: entity, item_id: entity,
   }, args => bridge.command('feed_beefalo', args));
-  register('dst_attack', 'Engage an observed attackable target, including sanity shadows and clockworks. A surfaced mole accepts an empty-hand or lantern strike. Uses the default 15 Hz zero-IPC in-client int8 RK runtime ("lua") or HTTP combat_rl ("rl" on 127.0.0.1:8769); Ancient Guardian stays on specialist port 8767. Explicit stop and manual input revoke control. A kill needs an observed death.', {
+  register('dst_attack', 'Engage an observed attackable target (including sanity shadows, clockworks, and Ancient Guardian) via DST Native RL v1.2 ("lua" distilled pure-Lua in-client by default, or local CUDA "http"/"cuda" on 127.0.0.1:8771). Explicit stop and manual input revoke control. A kill needs an observed death.', {
     target_id: entity,
-    backend: z.enum(['auto', 'lua', 'rl']).optional().describe('Combat backend override. Default "auto" uses active dst_combat_mode backend ("lua" by default).'),
-    port: z.number().int().min(1024).max(65535).optional().describe('Optional loopback RL combat server port (default 8769).'),
-    hz: z.number().int().min(5).max(20).optional().describe('Optional policy tick rate override (default 15 for lua, 10 for rl).'),
-    allow_heal: z.boolean().optional(),
-    allow_craft: z.boolean().optional(),
-    allow_panflute: z.boolean().optional(),
-    loot_mode: z.enum(['none', 'urgent_only', 'wanted', 'all_drops']).optional(),
-    want_loot_urgent: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(16).optional(),
-    want_loot_optional: z.array(z.string().regex(/^[a-z0-9_]{1,64}$/)).max(32).optional(),
-    max_hits_abort: z.number().int().min(1).max(100).nullable().optional(),
+    backend: z.enum(['auto', 'lua', 'http', 'cuda']).optional().describe('Combat backend override. Default "auto" uses active dst_native_rl_mode backend ("lua" by default).'),
+    specialist: z.enum(['auto', 'overworld', 'caves', 'ag']).optional(),
+    port: z.number().int().min(1024).max(65535).optional().describe('Optional loopback Native RL server port (default 8771).'),
+    hz: z.number().int().min(5).max(20).optional().describe('Optional policy tick rate override (default 10).'),
   }, args => bridge.command('attack', args));
   register('dst_toss_torch', 'Toss the equipped torch onto nearby revealed ground through Wilson\'s native skill. Requires the active Torch Toss skill and observed stationary light for success. Use dst_harvest to recover the landed torch.', {
     x: coordinate, z: coordinate,
@@ -506,7 +463,7 @@ export function createMcp(bridge) {
     const memory = {
       ...createSurvivalMemory(view, goal, bridge.tasks.navigation, {
         ...orders,
-        combat_backend: orders.combat_backend ?? bridge.combatMode.backend,
+        combat_backend: orders.combat_backend ?? bridge.nativeRlMode.backend,
       }),
       poi_watch: bridge.activePoiWatch(view.world?.shard),
       poi_watch_custom: bridge.explicitCustomPoiWatch(),
@@ -524,7 +481,7 @@ export function createMcp(bridge) {
     const decisionId = bridge.recordInlineDecision({ refType: 'task', refId: task.id, tool: 'dst_task_start', args: { goal, timeout_seconds, ...orders }, decision });
     return { ...task, ...(decisionId ? { decision_id: decisionId } : {}) };
   });
-  register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds with early-wake triggers (AG sighted, combat/rl_policy receipt, low HP, shard/session change, blocked/failed). State defaults to terse summary; pass raw: true for full snapshot.', {
+  register('dst_task_status', 'Read progress and recent verified actions for a delegated task; optionally wait up to 30 seconds with early-wake triggers (AG sighted, native_rl receipt, low HP, shard/session change, blocked/failed). State defaults to terse summary; pass raw: true for full snapshot.', {
     id: z.string().min(1), wait_ms: z.number().int().min(0).max(30000).default(0), raw: rawFlag, hp_threshold: hpThresholdOpt,
   }, async ({ id, wait_ms, raw, hp_threshold }) => {
     const { value: task, wakeReason } = await waitForStatus(bridge, () => bridge.tasks.status(id), wait_ms, { hpThreshold: hp_threshold });

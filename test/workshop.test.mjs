@@ -50,23 +50,25 @@ test('build-workshop emits a zero-HTTP standalone bundle with transparency heade
   assert.deepEqual(Array.from(ktexTopRow0), Array.from(pngTopRow0), 'KTEX top row must match top row of PNG');
   assert.ok(res.files.includes('scripts/dst_mcp/catalog_data.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ruins_actions.lua'));
-  assert.ok(res.files.includes('scripts/dst_mcp/ag_host.lua'));
-  assert.ok(res.files.includes('scripts/dst_mcp/combat_host.lua'));
+  assert.ok(res.files.includes('scripts/dst_mcp/native_rl_host.lua'));
+  assert.ok(res.files.includes('scripts/dst_mcp/native_rl_lua_runtime.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/boss_router.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ui_map_oracle.lua'));
   assert.ok(res.files.includes('scripts/dst_mcp/ui_combat_hud.lua'));
   assert.ok(!res.files.includes('AGENTS.md'), 'Workshop bundle must exclude dev AGENTS.md');
   assert.ok(!res.files.includes('README.md'), 'Workshop bundle must exclude dev README.md');
   assert.ok(!res.files.includes('scripts/dst_mcp/combat.lua'), 'Retired combat.lua must never appear');
+  assert.ok(!res.files.includes('scripts/dst_mcp/combat_host.lua'), 'Retired combat_host.lua must never appear');
+  assert.ok(!res.files.includes('scripts/dst_mcp/ag_host.lua'), 'Retired ag_host.lua must never appear');
 
   const modmain = readFileSync(join(outDir, 'modmain.lua'), 'utf8');
   assert.match(modmain, /local MCP_BRIDGE_INCLUDED = false/);
-  assert.equal(/QueryServer|127\.0\.0\.1|8766|8767|8768|8769/.test(modmain), false, 'Workshop modmain must contain zero HTTP/port references');
+  assert.equal(/QueryServer|127\.0\.0\.1|8766|8767|8768|8769|8771/.test(modmain), false, 'Workshop modmain must contain zero HTTP/port references');
 
   for (const wfile of [
-    'scripts/dst_mcp/combat_surface_weights.lua',
-    'scripts/dst_mcp/combat_caves_weights.lua',
-    'scripts/dst_mcp/ag_lua_weights.lua',
+    'scripts/dst_mcp/native_rl_overworld_weights.lua',
+    'scripts/dst_mcp/native_rl_caves_weights.lua',
+    'scripts/dst_mcp/native_rl_ag_weights.lua',
     'scripts/dst_mcp/map_unet_surface.lua',
     'scripts/dst_mcp/map_unet_caves.lua',
   ]) {
@@ -201,7 +203,7 @@ hud.controls = {topright_root = mw("TR"), bottomright_root = mw("BR"), mapcontro
 hud.HasInputFocus = function() return false end
 hud.IsMapScreenOpen = function() return false end
 G = {
-  pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, print = noop,
+  pcall = pcall, error = error, tonumber = tonumber, pairs = pairs, ipairs = ipairs, next = next, print = noop,
   math = math, table = table, string = string, tostring = tostring, type = type,
   rawget = rawget, rawset = rawset, coroutine = coroutine, collectgarbage = collectgarbage,
   package = {loaded = {}}, load = load, loadstring = load, json = jsonenv,
@@ -231,8 +233,12 @@ G = {
     GetScreenSize = function() return 1280, 720 end,
     GetPersistentString = function(_, _, cb) cb(false, "") end,
     SetPersistentString = noop,
-    QueryServer = function(_, url, cb, _, body)
-      assert(url == "http://127.0.0.1:8766/exchange", "Dev mode must still hit local MCP bridge")
+    QueryServer = function(_, url, cb, method, body)
+      if url == "http://127.0.0.1:8771/health" and method == "GET" then
+        if cb then cb('{"ok":false}', false, 0) end
+        return
+      end
+      assert(url == "http://127.0.0.1:8766/exchange", "Dev mode must still hit local MCP bridge, got " .. tostring(url))
       ex_body, ex_cb = body, cb
     end,
   },
@@ -280,8 +286,7 @@ local srcs = {
   ["scripts/dst_mcp/control.lua"] = DEV_CONTROL,
   ["scripts/dst_mcp/catalog_data.lua"] = DEV_CATALOG_DATA,
   ["scripts/dst_mcp/ruins_actions.lua"] = DEV_RUINS_ACTIONS,
-  ["scripts/dst_mcp/ag_host.lua"] = DEV_AG_HOST,
-  ["scripts/dst_mcp/combat_host.lua"] = DEV_COMBAT_HOST,
+  ["scripts/dst_mcp/native_rl_host.lua"] = DEV_NATIVE_RL_HOST,
   ["scripts/dst_mcp/boss_router.lua"] = DEV_BOSS,
   ["scripts/dst_mcp/ui_map_oracle.lua"] = DEV_MAP,
   ["scripts/dst_mcp/ui_combat_hud.lua"] = DEV_HUD,
@@ -316,8 +321,7 @@ DEV_COEXIST_OK = true
       ['DEV_CONTROL', readFileSync(join(project, 'mod/scripts/dst_mcp/control.lua'), 'utf8')],
       ['DEV_CATALOG_DATA', readFileSync(join(project, 'mod/scripts/dst_mcp/catalog_data.lua'), 'utf8')],
       ['DEV_RUINS_ACTIONS', readFileSync(join(project, 'mod/scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
-      ['DEV_AG_HOST', readFileSync(join(project, 'mod/scripts/dst_mcp/ag_host.lua'), 'utf8')],
-      ['DEV_COMBAT_HOST', readFileSync(join(project, 'mod/scripts/dst_mcp/combat_host.lua'), 'utf8')],
+      ['DEV_NATIVE_RL_HOST', readFileSync(join(project, 'mod/scripts/dst_mcp/native_rl_host.lua'), 'utf8')],
       ['DEV_BOSS', readFileSync(join(project, 'mod/scripts/dst_mcp/boss_router.lua'), 'utf8')],
       ['DEV_MAP', readFileSync(join(project, 'mod/scripts/dst_mcp/ui_map_oracle.lua'), 'utf8')],
       ['DEV_HUD', readFileSync(join(project, 'mod/scripts/dst_mcp/ui_combat_hud.lua'), 'utf8')],
@@ -458,6 +462,7 @@ end
 local function make_mob(guid, prefab, x, z, targeting_player)
     return {
         GUID = guid, prefab = prefab,
+        Network = {},
         IsValid = function() return true end,
         HasTag = function(_, tag)
             if tag == "hostile" or tag == "monster" or tag == "_combat" then return true end
@@ -575,7 +580,7 @@ G = {
         AddComponent = function(self, name) self.components[name] = {AddOnUpdateFn = noop, RemoveOnUpdateFn = noop} end,
         DoStaticPeriodicTask = function(_, period, fn)
             if period <= 0.002 then frame_tick = fn
-            elseif period == 0.1 then watchdog_tick = fn
+            elseif period == 0.1 and not watchdog_tick then watchdog_tick = fn
             elseif period < 0.21 and period > 0.04 then
                 if not combat_task then combat_task = fn else rl_task = fn end
             end
@@ -651,16 +656,17 @@ G = {
 setmetatable(G, {
     __index = function(_, k)
         if k == "DST_MCP_Control" or k == "DST_MCP_BossRouter" or k == "DST_MCP_UiMapOracle"
-            or k == "DST_MCP_UiCombatHud" or k == "DST_MCP_CombatLua" or k == "DST_MCP_CombatLuaWeights"
-            or k == "DST_MCP_CombatSurfaceWeights" or k == "DST_MCP_CombatCavesWeights"
-            or k == "DST_MCP_AgLua" or k == "DST_MCP_AgLuaWeights"
+            or k == "DST_MCP_UiCombatHud" or k == "DST_MCP_NativeRlHost" or k == "DST_MCP_NativeRlLua"
+            or k == "DST_MCP_NativeRlOverworldWeights" or k == "DST_MCP_NativeRlCavesWeights"
+            or k == "DST_MCP_NativeRlAgWeights"
             or k == "DST_MCP_MapUNetClient" or k == "DST_MCP_MapUNet_surface" or k == "DST_MCP_MapUNet_caves"
             or k == "getfenv" or k == "os" or k == "IsMigrating" or k == "Settings" or k == "RESET_ACTION"
             or k == "CONTROL_ROTATE_LEFT" or k == "CONTROL_ROTATE_RIGHT" or k == "CONTROL_MAP"
             or k == "CONTROL_ACTION" or k == "CONTROL_CONTROLLER_ATTACK" or k == "CONTROL_CONTROLLER_ACTION"
             or k == "CONTROL_CONTROLLER_ALTACTION" or k == "CONTROL_INVENTORY_USEONSELF"
             or k == "CONTROL_INVENTORY_USEONSCENE" or k == "CONTROL_INVENTORY_DROP"
-            or k == "BufferedAction" or k == "Vector3" or k == "ACTIONS" then
+            or k == "BufferedAction" or k == "Vector3" or k == "ACTIONS" or k == "CanEntitySeePoint"
+            or k == "VEGGIES" or k == "FOODTYPE" or k == "Profile" or k == "TheWorld" then
             return nil
         end
         error("strict.lua trap: undeclared global read G." .. tostring(k))
@@ -758,17 +764,15 @@ local mod_sources = {
     ["scripts/dst_mcp/control.lua"] = WS_CONTROL,
     ["scripts/dst_mcp/catalog_data.lua"] = WS_CATALOG_DATA,
     ["scripts/dst_mcp/ruins_actions.lua"] = WS_RUINS_ACTIONS,
-    ["scripts/dst_mcp/ag_host.lua"] = WS_AG_HOST,
-    ["scripts/dst_mcp/combat_host.lua"] = WS_COMBAT_HOST,
+    ["scripts/dst_mcp/native_rl_host.lua"] = WS_NATIVE_RL_HOST,
+    ["scripts/dst_mcp/native_rl_lua_runtime.lua"] = WS_NATIVE_RL_RT,
+    ["scripts/dst_mcp/native_rl_overworld_weights.lua"] = WS_NATIVE_RL_OW_WT,
+    ["scripts/dst_mcp/native_rl_caves_weights.lua"] = WS_NATIVE_RL_CV_WT,
+    ["scripts/dst_mcp/native_rl_ag_weights.lua"] = WS_NATIVE_RL_AG_WT,
     ["scripts/dst_mcp/cooking.lua"] = WS_COOKING,
     ["scripts/dst_mcp/boss_router.lua"] = WS_BOSS_ROUTER,
     ["scripts/dst_mcp/ui_map_oracle.lua"] = WS_UI_MAP,
     ["scripts/dst_mcp/ui_combat_hud.lua"] = WS_UI_HUD,
-    ["scripts/dst_mcp/combat_lua_runtime.lua"] = WS_COMBAT_RT,
-    ["scripts/dst_mcp/combat_surface_weights.lua"] = WS_COMBAT_SURF_WT,
-    ["scripts/dst_mcp/combat_caves_weights.lua"] = WS_COMBAT_CAVES_WT,
-    ["scripts/dst_mcp/ag_lua_runtime.lua"] = WS_AG_RT,
-    ["scripts/dst_mcp/ag_lua_weights.lua"] = WS_AG_WT,
     ["scripts/dst_mcp/map_unet_client.lua"] = WS_MAP_CLIENT,
     ["scripts/dst_mcp/map_unet_surface.lua"] = WS_MAP_SURF,
     ["scripts/dst_mcp/map_unet_caves.lua"] = WS_MAP_CAVES,
@@ -951,7 +955,7 @@ if rl_task then rl_task() elseif combat_task then combat_task() end
 key_handlers[1](114, true)
 watchdog_tick()
 assert(state_txt.text == "OFF", "Toggling R must return MINIBOSS to OFF")
-assert(G.package.loaded["dst_mcp/ag_lua_weights"] == nil, "Boss Router must clear package.loaded weights on disengage")
+assert(G.package.loaded["dst_mcp/native_rl_ag_weights"] == nil, "Boss Router must clear package.loaded weights on disengage")
 
 -- 6. Passive Guard (K) + Evade (X) pills!
 key_handlers[1](107, true) -- K
@@ -1052,16 +1056,16 @@ do
     local test_env_g = {
         rawget = rawget, rawset = rawset, pairs = pairs, ipairs = ipairs, type = type,
         tostring = tostring, pcall = pcall, math = math, table = table,
-        package = {loaded = {["dst_mcp/ag_lua_weights"] = true}},
+        package = {loaded = {["dst_mcp/native_rl_ag_weights"] = true}},
         collectgarbage = collectgarbage,
-        DST_MCP_AgLuaWeights = {dummy = true},
+        DST_MCP_NativeRlAgWeights = {dummy = true},
     }
     local br = br_mod.new(test_env_g, {env = nil, should_lazy_unload = function() return true end})
     assert(br.find_general_target(G.ThePlayer, chester) == nil, "P1-5: boss_router must reject companion Chester")
     assert(br.find_general_target(G.ThePlayer, spider) == spider, "P1-5: boss_router must accept hostile spider")
     br.unload_engine("unit_test", true)
-    assert(test_env_g.DST_MCP_AgLuaWeights == nil, "P1-4: unload_engine with nil caller_env must still clear G global")
-    assert(test_env_g.package.loaded["dst_mcp/ag_lua_weights"] == nil, "P1-4: unload_engine must clear package.loaded")
+    assert(test_env_g.DST_MCP_NativeRlAgWeights == nil, "P1-4: unload_engine with nil caller_env must still clear G global")
+    assert(test_env_g.package.loaded["dst_mcp/native_rl_ag_weights"] == nil, "P1-4: unload_engine must clear package.loaded")
 end
 
 -- #449 + #446: Direct ui_map_oracle unit assertions for best_guidance_point, frontier arrival auto-infer,
@@ -1330,135 +1334,28 @@ do
     assert(mo.get_state().witnessed == nil, "#449 Case 8: Dead beefalo must NOT falsely mark poi_beefalo witnessed")
 end
 
--- #459: Live glowberry spam guard in combat_lua_runtime.lua (with live_glowberry_guard=true)
--- while preserving 1:1 sim verb_mask parity when live_glowberry_guard is omitted!
+-- Verify unified dst_native_v1.2 pure-Lua runtime loads all 3 specialists (overworld, caves, ag) and steps legally.
 do
-    local rt_mod = assert(load(WS_COMBAT_RT, "@combat-rt-glow", "t", env))()
-    local enc_live = rt_mod.create_encoder(G, {live_glowberry_guard = true})
-    local enc_sim = rt_mod.create_encoder(G)
-
-    local function glow_frame(t, opts)
-        return {
-            sim_t = t, lc = "in_game",
-            world = {shard = opts.shard or "caves", phase = opts.phase or "night", full_moon = false},
-            goal = {mode = opts.mode or "clear_hostiles"},
-            p = {
-                x = 0, z = 0, hp = 150, hun = 150, san = 150,
-                in_light = opts.in_light,
-                glow_rem = opts.glow_rem,
-                hands = opts.hands or "hambat", hands_pct = 1.0,
-                inv = {glow_cnt = opts.glow_cnt or 20, free_slots = 5},
-            },
-            mobs = {}, hazards = {}, loot = {},
-        }
+    local rt_mod = assert(load(WS_NATIVE_RL_RT, "@native-rl-rt", "t", env))()
+    local w_ow = assert(load(WS_NATIVE_RL_OW_WT, "@native-rl-ow", "t", env))()
+    local w_cv = assert(load(WS_NATIVE_RL_CV_WT, "@native-rl-cv", "t", env))()
+    local w_ag = assert(load(WS_NATIVE_RL_AG_WT, "@native-rl-ag", "t", env))()
+    local eng = rt_mod.create_engine({overworld = w_ow, caves = w_cv, ag = w_ag}, G)
+    for _, sp in ipairs({"overworld", "caves", "ag"}) do
+        local res = eng.step_snapshot({
+            shard = sp == "overworld" and "surface" or "caves",
+            task = {mode = 0, designated_guids = {}},
+            player = {x = 0, z = 0, vx = 0, vz = 0, rot_deg = 0, hp = 150, hp_max = 150, hunger = 150, hunger_max = 150, sanity = 200, sanity_max = 200, in_light = true, light_val = 1, vis_radius = 18},
+            world = {phase = "day", season = "autumn", day = 1},
+            rays = {clr8 = {1,1,1,1,1,1,1,1}, light8 = {1,1,1,1,1,1,1,1}, web8 = {1,1,1,1,1,1,1,1}},
+            inventory = {},
+            entities = {{guid = 9001, prefab = sp == "ag" and "minotaur" or "spider", x = 4, z = 0, vx = 0, vz = 0, rot_deg = 180, phys_radius = 0.5, is_hostile = true, has_combat = true, primary_action = "attack", can_attack = true}},
+            recipes = {},
+        }, sp)
+        assert(res and res.ok == true, "native_rl_lua_runtime must step cleanly for specialist=" .. sp)
+        assert(res.rl_policy and res.rl_policy.specialist == sp, "specialist tag mismatch: " .. tostring(res.rl_policy and res.rl_policy.specialist))
+        assert(type(res.rl_policy.p_win) == "number", "Risk Advisor p_win must be numeric")
     end
-
-    -- (a) Caves + standing hands-free in ground-lantern light with hambat + 20 wormlight_lesser -> MASKED (0)!
-    local r_lit = enc_live.extract_frame(glow_frame(1.0, {shard = "caves", in_light = true, hands = "hambat", glow_cnt = 20}))
-    assert(r_lit.verb_mask[14] == 0, "#459(a): Standing in ground-lantern light with weapon must mask EAT_GLOWBERRY = 0")
-    -- Sim-parity encoder (default opts=nil) still keeps exact sim verb_mask[14] = 1!
-    local r_sim = enc_sim.extract_frame(glow_frame(1.0, {shard = "caves", in_light = true, hands = "hambat", glow_cnt = 20}))
-    assert(r_sim.verb_mask[14] == 1, "#459(sim): Default encoder must preserve exact sim verb_mask[14] parity")
-
-    -- (a2) Surface daytime -> MASKED (0) even if in_light=false!
-    local r_day = enc_live.extract_frame(glow_frame(1.1, {shard = "surface", phase = "day", in_light = false, hands = "hambat", glow_cnt = 20}))
-    assert(r_day.verb_mask[14] == 0, "#459(a2): Surface daytime must mask EAT_GLOWBERRY = 0")
-
-    -- (b) Caves darkness with glow_rem=0 -> ALLOWED (1); after pending eat RPC -> MASKED (0) before inv decrements;
-    -- after inv decrements 20->19 (glow_rem=60s) -> STILL MASKED (0) while glow_rem > 22s!
-    local r_dark = enc_live.extract_frame(glow_frame(2.0, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 20}))
-    assert(r_dark.verb_mask[14] == 1, "#459(b): Darkness with glow_rem=0 must permit 1 EAT_GLOWBERRY")
-    enc_live.observe_rpcs({{rpc = "UseItemFromInvTile", action = "EAT", item = {prefab = "wormlight_lesser"}}}, 2.0, 0, 0, false)
-    local r_pend = enc_live.extract_frame(glow_frame(2.2, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 20}))
-    assert(r_pend.verb_mask[14] == 0, "#459(b): Pending glowberry eat RPC must mask EAT_GLOWBERRY = 0 (no stack spam!)")
-    local r_conf = enc_live.extract_frame(glow_frame(2.6, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 19}))
-    assert(r_conf.verb_mask[14] == 0, "#459(b): Confirmed glowberry eat (glow_rem=60s) must mask EAT_GLOWBERRY = 0")
-    local r_still = enc_live.extract_frame(glow_frame(25.0, {shard = "caves", in_light = false, hands = "hambat", glow_cnt = 19}))
-    assert(r_still.verb_mask[14] == 0, "#459(b): While glow_rem (~37.6s) > 22s must keep EAT_GLOWBERRY = 0")
-
-    -- (c) Once glow_rem fades <= 22s, holding a lantern/torch OR darkness OR evade_and_escape cleanly permits 1 eat!
-    local r_hold_lan = enc_live.extract_frame(glow_frame(45.0, {shard = "caves", in_light = true, hands = "lantern", glow_cnt = 19}))
-    assert(r_hold_lan.verb_mask[14] == 1, "#459(c): Holding lantern in caves with glow_rem <= 22s must permit 1 EAT_GLOWBERRY")
-    local r_evade = enc_live.extract_frame(glow_frame(45.1, {shard = "caves", in_light = true, hands = "hambat", mode = "evade_and_escape", glow_cnt = 19}))
-    assert(r_evade.verb_mask[14] == 1, "#459(c): evade_and_escape in caves with glow_rem <= 22s must permit 1 EAT_GLOWBERRY")
-
-    -- (b2) Fresh encoder with pre-existing client glowberry light (p.glow_rem = 45s) -> MASKED (0) on tick 1!
-    local enc_pre = rt_mod.create_encoder(G, {live_glowberry_guard = true})
-    local r_pre = enc_pre.extract_frame(glow_frame(1.0, {shard = "caves", in_light = false, hands = "hambat", glow_rem = 45.0, glow_cnt = 20}))
-    assert(r_pre.verb_mask[14] == 0, "#459(b2): Pre-existing glowberry light (glow_rem=45s) must mask EAT_GLOWBERRY = 0")
-
-    -- #470: Volt Goat Normal (40) & Charged (41) + all 8 new rev 12 animations!
-    local r_vg = enc_sim.extract_frame({
-        sim_t = 5.0, lc = "in_game",
-        world = {shard = "surface", phase = "day"},
-        goal = {mode = "clear_hostiles"},
-        p = {x = 0, z = 0, hp = 150, hun = 150, san = 150, hands = "glasscutter", hands_pct = 0.8, head = "dreadstonehat", head_pct = 0.9, body = "armordreadstone", body_pct = 0.9, inv = {}},
-        mobs = {
-            {id = "vg1", prefab = "lightninggoat", x = 6, z = 0, anim = "walk", can_see = true},
-            {id = "vg2", prefab = "lightninggoat", x = 8, z = 0, charged = true, anim = "shock_pst", can_see = true},
-            {id = "vg3", prefab = "lightninggoat", x = 10, z = 0, build = "lightning_goat_shocked_build", anim = "taunt_pre", can_see = true},
-            {id = "vg4", prefab = "lightninggoat", x = 12, z = 0, anim = "bleet", can_see = true},
-        },
-        hazards = {}, loot = {},
-    })
-    assert(r_vg.obs[31] > 1.1, "#471: glasscutter (68 dmg) must encode eq_dmg/60 > 1.1")
-    assert(math.abs(r_vg.obs[43] - 0.90) < 1e-4, "#471: dreadstonehat must encode head_abs=0.90")
-    assert(math.abs(r_vg.obs[45] - 0.90) < 1e-4, "#471: armordreadstone must encode body_abs=0.90")
-    local vg_sp, vg_anim = {}, {}
-    for k = 1, 4 do
-        local gid = r_vg.slot_guids[k]
-        vg_sp[gid] = r_vg.slot_species[k]
-        local b = 85 + (k - 1) * 33
-        for a = 0, 9 do if r_vg.obs[b + 17 + a] > 0.5 then vg_anim[gid] = a end end
-    end
-    assert(vg_sp.vg1 == 40 and vg_anim.vg1 == 1, "#470: Normal Volt Goat walk -> species 40, ANIM_MOVE(1)")
-    assert(vg_sp.vg2 == 41 and vg_anim.vg2 == 5, "#470: Charged Volt Goat shock_pst -> species 41, ANIM_HIT_FLINCH(5)")
-    assert(vg_sp.vg3 == 41 and vg_anim.vg3 == 4, "#470: Shocked-build Volt Goat taunt_pre -> species 41, ANIM_RECOVERY(4)")
-    assert(vg_sp.vg4 == 40 and vg_anim.vg4 == 0, "#470: Normal Volt Goat bleet -> species 40, ANIM_IDLE(0)")
-
-    -- #550 (rev 14): Marotter (species 42), is_insulated (obs[69]), and secs_since_last_attack (obs[b+33])
-    local r_r14 = enc_sim.extract_frame({
-        sim_t = 5.5, lc = "in_game",
-        world = {shard = "surface", phase = "day"},
-        goal = {mode = "clear_hostiles"},
-        p = {x = 0, z = 0, hp = 150, hun = 150, san = 150, is_insulated = true, head = "eyebrellahat", head_pct = 0.9, hands = "orangestaff", hands_pct = 0.8, body = "yellowamulet", body_pct = 0.0, inv = {}},
-        mobs = {
-            {id = "ot1", prefab = "otter", x = 5, z = 0, anim = "bite", can_see = true},
-        },
-        hazards = {}, loot = {},
-    })
-    assert(#r_r14.obs == 965, "#550: rev 14 OBS_DIM must be 965")
-    assert(r_r14.obs[69] > 0.5, "#550: is_insulated must encode at obs[69] = 1.0")
-    assert(r_r14.slot_species[1] == 42, "#550: Marotter (otter) must encode species 42")
-    assert(r_r14.obs[85 + 33] < 1e-4, "#550: attacking Marotter bite must encode secs_since_last_attack = 0.0")
-
-    -- #471: live_craft_guard blocks CRAFT_ARMOR & CRAFT_WEAPON when well-geared, allows when low/bare, keeps default sim parity!
-    local enc_cg = rt_mod.create_encoder(G, {live_craft_guard = true})
-    local function craft_frame(p_extra)
-        local pf = {
-            x = 0, z = 0, hp = 150, hun = 150, san = 150,
-            hands = p_extra.hands, hands_pct = p_extra.hands_pct or 1.0,
-            head = p_extra.head, head_pct = p_extra.head_pct or 0.0,
-            body = p_extra.body, body_pct = p_extra.body_pct or 0.0,
-            inv = {
-                can_craft_head_armor = true, can_craft_body_armor = true, can_craft_weapon = true,
-                items = p_extra.items or {},
-            },
-        }
-        return {sim_t = 6.0, lc = "in_game", world = {shard = "surface", phase = "day"}, goal = {mode = "clear_hostiles", allow_craft = true}, p = pf, mobs = {}, hazards = {}, loot = {}}
-    end
-    -- Full Thulecite Crown + Suit + Glasscutter -> BOTH CRAFT_ARMOR (19) & CRAFT_WEAPON (20) MASKED OFF (0)!
-    local rc_full = enc_cg.extract_frame(craft_frame({hands = "glasscutter", hands_pct = 0.8, head = "ruinshat", head_pct = 1.0, body = "armorruins", body_pct = 1.0}))
-    assert(rc_full.verb_mask[19] == 0 and rc_full.verb_mask[20] == 0, "#471: Full Thulecite + Glasscutter must mask CRAFT_ARMOR=0 and CRAFT_WEAPON=0")
-    -- Sim-parity encoder (default opts=nil) keeps exact sim verb_mask parity (=1)!
-    local rc_sim = enc_sim.extract_frame(craft_frame({hands = "glasscutter", hands_pct = 0.8, head = "ruinshat", head_pct = 1.0, body = "armorruins", body_pct = 1.0}))
-    assert(rc_sim.verb_mask[19] == 1 and rc_sim.verb_mask[20] == 1, "#471(sim): Default encoder must preserve exact sim CRAFT_ARMOR/WEAPON parity")
-    -- Bare head/body WITH partial 30% spare footballhat -> CRAFT_ARMOR still masked OFF (0)!
-    local rc_spare = enc_cg.extract_frame(craft_frame({hands = "sword_lunarplant", hands_pct = 0.5, items = {{prefab = "footballhat", pct = 0.30}}}))
-    assert(rc_spare.verb_mask[19] == 0 and rc_spare.verb_mask[20] == 0, "#471: Usable 30% spare helmet must mask CRAFT_ARMOR=0")
-    -- Low 20% armor + low 10-hit axe + zero spares -> BOTH CRAFT_ARMOR (19) & CRAFT_WEAPON (20) ALLOWED (1)!
-    local rc_low = enc_cg.extract_frame(craft_frame({hands = "axe", hands_pct = 0.10, head = "footballhat", head_pct = 0.20}))
-    assert(rc_low.verb_mask[19] == 1 and rc_low.verb_mask[20] == 1, "#471: Low 20% armor & 10-hit axe with 0 spares must permit CRAFT_ARMOR=1 & CRAFT_WEAPON=1")
 end
 
 TEST_WORKSHOP_SANDBOX_OK = true
@@ -1474,17 +1371,15 @@ TEST_WORKSHOP_SANDBOX_OK = true
       ['WS_CONTROL', readFileSync(join(outDir, 'scripts/dst_mcp/control.lua'), 'utf8')],
       ['WS_CATALOG_DATA', readFileSync(join(outDir, 'scripts/dst_mcp/catalog_data.lua'), 'utf8')],
       ['WS_RUINS_ACTIONS', readFileSync(join(outDir, 'scripts/dst_mcp/ruins_actions.lua'), 'utf8')],
-      ['WS_AG_HOST', readFileSync(join(outDir, 'scripts/dst_mcp/ag_host.lua'), 'utf8')],
-      ['WS_COMBAT_HOST', readFileSync(join(outDir, 'scripts/dst_mcp/combat_host.lua'), 'utf8')],
+      ['WS_NATIVE_RL_HOST', readFileSync(join(outDir, 'scripts/dst_mcp/native_rl_host.lua'), 'utf8')],
+      ['WS_NATIVE_RL_RT', readFileSync(join(outDir, 'scripts/dst_mcp/native_rl_lua_runtime.lua'), 'utf8')],
+      ['WS_NATIVE_RL_OW_WT', readFileSync(join(outDir, 'scripts/dst_mcp/native_rl_overworld_weights.lua'), 'utf8')],
+      ['WS_NATIVE_RL_CV_WT', readFileSync(join(outDir, 'scripts/dst_mcp/native_rl_caves_weights.lua'), 'utf8')],
+      ['WS_NATIVE_RL_AG_WT', readFileSync(join(outDir, 'scripts/dst_mcp/native_rl_ag_weights.lua'), 'utf8')],
       ['WS_COOKING', readFileSync(join(outDir, 'scripts/dst_mcp/cooking.lua'), 'utf8')],
       ['WS_BOSS_ROUTER', readFileSync(join(outDir, 'scripts/dst_mcp/boss_router.lua'), 'utf8')],
       ['WS_UI_MAP', readFileSync(join(outDir, 'scripts/dst_mcp/ui_map_oracle.lua'), 'utf8')],
       ['WS_UI_HUD', readFileSync(join(outDir, 'scripts/dst_mcp/ui_combat_hud.lua'), 'utf8')],
-      ['WS_COMBAT_RT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_lua_runtime.lua'), 'utf8')],
-      ['WS_COMBAT_SURF_WT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_surface_weights.lua'), 'utf8')],
-      ['WS_COMBAT_CAVES_WT', readFileSync(join(outDir, 'scripts/dst_mcp/combat_caves_weights.lua'), 'utf8')],
-      ['WS_AG_RT', readFileSync(join(outDir, 'scripts/dst_mcp/ag_lua_runtime.lua'), 'utf8')],
-      ['WS_AG_WT', readFileSync(join(outDir, 'scripts/dst_mcp/ag_lua_weights.lua'), 'utf8')],
       ['WS_MAP_CLIENT', readFileSync(join(outDir, 'scripts/dst_mcp/map_unet_client.lua'), 'utf8')],
       ['WS_MAP_SURF', readFileSync(join(outDir, 'scripts/dst_mcp/map_unet_surface.lua'), 'utf8')],
       ['WS_MAP_CAVES', readFileSync(join(outDir, 'scripts/dst_mcp/map_unet_caves.lua'), 'utf8')],

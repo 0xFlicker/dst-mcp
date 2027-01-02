@@ -274,7 +274,7 @@ function M.new(G, hooks)
         return false
     end
 
-    -- Current solid pill state derived directly from local combat_rl / boss_router.
+    -- Current solid pill state derived directly from local native_rl / boss_router.
     function ui.current_state_key()
         if ui.pref_get("mod_profile") == "map_only" then
             return "map_only"

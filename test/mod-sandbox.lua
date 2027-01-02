@@ -58,6 +58,10 @@ local G = {
     },
     TheSim = {
         QueryServer = function(_, url, cb, method, payload)
+            if url == "http://127.0.0.1:8771/health" and method == "GET" then
+                if cb then cb('{"ok":false}', false, 0) end
+                return
+            end
             assert(url == "http://127.0.0.1:8766/exchange")
             assert(method == "POST")
             callback, body = cb, payload
@@ -75,8 +79,6 @@ env.modimport = function(path)
         ["scripts/dst_mcp/control.lua"] = DST_CONTROL_SOURCE,
         ["scripts/dst_mcp/catalog_data.lua"] = DST_CATALOG_DATA_SOURCE,
         ["scripts/dst_mcp/ruins_actions.lua"] = DST_RUINS_ACTIONS_SOURCE,
-        ["scripts/dst_mcp/ag_host.lua"] = DST_AG_HOST_SOURCE,
-        ["scripts/dst_mcp/combat_host.lua"] = DST_COMBAT_HOST_SOURCE,
         ["scripts/dst_mcp/native_rl_host.lua"] = DST_NATIVE_RL_HOST_SOURCE,
         ["scripts/dst_mcp/cooking.lua"] = DST_COOKING_SOURCE,
     }

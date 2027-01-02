@@ -15,9 +15,8 @@ test('passive expedition spans shard sessions, retains brief inventory changes a
   bridge.setDemoRecord(config);
   assert.throws(() => bridge.setDemoRecord(config), /Stop/);
   const run = bridge.expedition;
-  assert.throws(() => bridge.setCombatMode({ active: true }), /human expedition/);
-  assert.throws(() => bridge.setCombatMode({ ambush_armed: true }), /human expedition/);
-  assert.throws(() => bridge.setRlPolicy({ active: true }), /human expedition/);
+  assert.throws(() => bridge.setNativeRlMode({ active: true }), /human expedition/);
+  assert.throws(() => bridge.setNativeRlMode({ ambush_armed: true }), /human expedition/);
   function tick(session, seq, shard, count) {
     now += 250;
     return bridge.exchange({ session, seq, lifecycle: 'in_game', results: [], observation: {

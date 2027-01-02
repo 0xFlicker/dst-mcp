@@ -98,8 +98,8 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
   await client.connect(b);
   try {
     const { tools } = await client.listTools();
-    assert.equal(tools.length, 56);
-    for (const name of ['dst_set_interests', 'dst_log_decision', 'dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record', 'dst_expedition_mark', 'dst_rl_policy', 'dst_combat_mode', 'dst_native_rl_mode', 'dst_watch_pois', 'dst_predict_map']) assert.ok(tools.some(t => t.name === name));
+    assert.equal(tools.length, 54);
+    for (const name of ['dst_set_interests', 'dst_log_decision', 'dst_mob_catalog', 'dst_set_mob_policy', 'dst_cook_meat', 'dst_loot_container', 'dst_demo_record', 'dst_expedition_mark', 'dst_native_rl_mode', 'dst_watch_pois', 'dst_predict_map']) assert.ok(tools.some(t => t.name === name));
     const edgeWalk = tools.find(tool => tool.name === 'dst_follow_cave_edge');
     assert.deepEqual(edgeWalk.inputSchema.required.sort(), ['void_x', 'void_z', 'x', 'z']);
     for (const name of ['dst_cook_green_cap', 'dst_cook_blue_cap']) {
@@ -140,9 +140,9 @@ test('official MCP client discovers helper schemas and receives typed lifecycle 
     assert.deepEqual((await client.callTool({ name: 'dst_observe', arguments: {} })).structuredContent.demo_record, demoOn.structuredContent);
     const demoOff = await client.callTool({ name: 'dst_demo_record', arguments: { active: false } });
     assert.equal(demoOff.structuredContent.active, false);
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 80 } })).isError, true);
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10 } })).isError, true);
-    const rlOff = await client.callTool({ name: 'dst_rl_policy', arguments: { active: false } });
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, backend: 'cuda', port: 80 } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, backend: 'cuda', port: 8771, hz: 10 } })).isError, true);
+    const rlOff = await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: false } });
     assert.equal(rlOff.structuredContent.active, false);
     for (const name of ['dst_refuel_lantern', 'dst_drop_light', 'dst_cook_meatballs', 'dst_work', 'dst_craft', 'dst_precraft', 'dst_eat', 'dst_feed_beefalo', 'dst_equip', 'dst_unequip', 'dst_attack', 'dst_toss_torch', 'dst_ignite', 'dst_cave_travel', 'dst_plan', 'dst_task_start', 'dst_task_status', 'dst_play_start', 'dst_play_status']) {
       assert.ok(tools.some(tool => tool.name === name), name);
@@ -511,67 +511,68 @@ test('MCP discovers typed stock and source orders, applies custom shopping miles
   }
 });
 
-test('RL policy activation is session-bound and disarms on session change, death, stop, and manual takeover', async () => {
+test('native RL mode activation is session-bound and disarms on session change, death, stop, and manual takeover', async () => {
   const bridge = new GameBridge();
   const server = createMcp(bridge);
-  const client = new Client({ name: 'rl-policy-session-test', version: '1' });
+  const client = new Client({ name: 'native-rl-session-test', version: '1' });
   const [a, b] = InMemoryTransport.createLinkedPair();
   await server.connect(a);
   await client.connect(b);
   try {
-    // Disconnected / frontend cannot arm RL
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
+    // Disconnected / frontend cannot arm native_rl
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true } })).isError, true);
     bridge.exchange({ session: 'fe', seq: 1, lifecycle: 'frontend', observation: {}, results: [] });
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true } })).isError, true);
 
-    // Living in-game session can arm RL, rejects expected_session mismatches, and requires Lag Compensation OFF
+    // Living in-game session can arm native_rl, rejects expected_session mismatches, and requires Lag Compensation OFF
     const predObs = { player: { prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: true } };
     bridge.exchange({ session: 's1', seq: 1, lifecycle: 'in_game', observation: predObs, results: [] });
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, expected_session: 's1' } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, expected_session: 's1' } })).isError, true);
     const livingObs = { player: { prefab: 'wilson', health: { current: 150 }, controls_enabled: true, movement_prediction: false } };
     bridge.exchange({ session: 's1', seq: 2, lifecycle: 'in_game', observation: livingObs, results: [] });
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, expected_session: 'other-session' } })).isError, true);
-    const armed1 = await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10, expected_session: 's1' } });
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, expected_session: 'other-session' } })).isError, true);
+    const armed1 = await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, backend: 'cuda', port: 8771, hz: 10, expected_session: 's1' } });
     assert.equal(armed1.isError, undefined);
     assert.equal(armed1.structuredContent.active, true);
+    assert.equal(armed1.structuredContent.backend, 'http');
     assert.equal(armed1.structuredContent.session, 's1');
     const act1 = armed1.structuredContent.activation_id;
     assert.ok(typeof act1 === 'string' && act1.length > 0);
     const ex1 = bridge.exchange({ session: 's1', seq: 3, lifecycle: 'in_game', observation: livingObs, results: [] });
-    assert.equal(ex1.rl_policy.active, true);
-    assert.equal(ex1.rl_policy.activation_id, act1);
+    assert.equal(ex1.native_rl_mode.active, true);
+    assert.equal(ex1.native_rl_mode.activation_id, act1);
 
-    // Manual takeover reported by mod immediately disarms bridge-side RL so next heartbeat never rearms
+    // Manual takeover reported by mod immediately disarms bridge-side native_rl so next heartbeat never rearms
     const exRevoked = bridge.exchange({
       session: 's1', seq: 4, lifecycle: 'in_game',
-      observation: { ...livingObs, rl_policy: { active: false, revoked_activation_id: act1, revoked_reason: 'Manual gameplay input took control' } },
+      observation: { ...livingObs, native_rl: { active: false, revoked_activation_id: act1, revoked_reason: 'Manual gameplay input took control' } },
       results: [],
     });
-    assert.equal(exRevoked.rl_policy.active, false);
-    assert.equal(bridge.rlPolicy.active, false);
+    assert.equal(exRevoked.native_rl_mode.active, false);
+    assert.equal(bridge.nativeRlMode.active, false);
 
     // Re-arm in s1, then switch to a new session s2 -> very first tick of s2 gets active=false
-    const armed2 = await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10 } });
+    const armed2 = await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, backend: 'lua', hz: 10 } });
     assert.equal(armed2.structuredContent.active, true);
     const exNewSess = bridge.exchange({ session: 's2', seq: 1, lifecycle: 'in_game', observation: livingObs, results: [] });
-    assert.equal(exNewSess.rl_policy.active, false);
-    assert.equal(bridge.rlPolicy.active, false);
+    assert.equal(exNewSess.native_rl_mode.active, false);
+    assert.equal(bridge.nativeRlMode.active, false);
 
     // Re-arm in s2, verify mutual exclusion with gameplay commands/tasks/play, then disarm via ghost
-    const armed3 = await client.callTool({ name: 'dst_rl_policy', arguments: { active: true, port: 8767, hz: 10 } });
+    const armed3 = await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true, backend: 'lua', hz: 10 } });
     assert.equal(armed3.structuredContent.active, true);
     assert.equal((await client.callTool({ name: 'dst_craft', arguments: { recipe: 'torch' } })).isError, true);
     assert.equal((await client.callTool({ name: 'dst_task_start', arguments: { goal: { type: 'survive' } } })).isError, true);
     assert.equal((await client.callTool({ name: 'dst_play_start', arguments: {} })).isError, true);
     const exGhost = bridge.exchange({ session: 's2', seq: 2, lifecycle: 'ghost', observation: { player: { health: { current: 0 } } }, results: [] });
-    assert.equal(exGhost.rl_policy.active, false);
-    assert.equal(bridge.rlPolicy.active, false);
+    assert.equal(exGhost.native_rl_mode.active, false);
+    assert.equal(bridge.nativeRlMode.active, false);
 
-    // Conversely, an active gameplay command blocks arming RL until completed or stopped
+    // Conversely, an active gameplay command blocks arming native_rl until completed or stopped
     bridge.exchange({ session: 's3', seq: 1, lifecycle: 'in_game', observation: livingObs, results: [] });
     const craftCmd = await client.callTool({ name: 'dst_craft', arguments: { recipe: 'torch' } });
     assert.equal(craftCmd.isError, undefined);
-    assert.equal((await client.callTool({ name: 'dst_rl_policy', arguments: { active: true } })).isError, true);
+    assert.equal((await client.callTool({ name: 'dst_native_rl_mode', arguments: { active: true } })).isError, true);
     await client.callTool({ name: 'dst_stop', arguments: {} });
   } finally {
     await client.close();
@@ -619,22 +620,21 @@ test('status tools wake early on AG sighting, combat/rl receipts, low HP, and sh
     assert.equal(hpRes.structuredContent.state.summary, undefined);
     assert.equal(hpRes.structuredContent.state.observation.player.health.current, 45);
 
-    // 3. Wake early on combat_rl handoff receipt
+    // 3. Wake early on native_rl handoff receipt
     const combatWait = client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 3000, hp_threshold: 20 } });
     setTimeout(() => tick({
       player: { ...baseObs.player, health: { current: 90 } },
-      combat_rl: { active: false, last_receipt: { receipt_seq: 1, outcome: 'cleared', handoff_reason: 'threats_cleared' } },
+      native_rl: { active: false, last_receipt: { seq: 1, handoff_reason: 'threats_cleared' } },
     }), 60);
     const combatRes = await combatWait;
-    assert.equal(combatRes.structuredContent.wake_reason, 'combat_receipt');
+    assert.equal(combatRes.structuredContent.wake_reason, 'native_rl_receipt');
 
     // 4. Sticky revoked_owner_id / revoked_activation_id from an earlier owner must NOT spuriously wake wait_ms,
     // while a fresh revocation change wakes immediately with control_revoked.
     tick({
       player: { ...baseObs.player, health: { current: 120 } },
       local_control: { revoked_owner_id: 'stale-owner-1' },
-      combat_rl: { active: false, revoked_activation_id: 'stale-combat-1', last_receipt: { receipt_seq: 1, outcome: 'cleared' } },
-      rl_policy: { active: false, revoked_activation_id: 'stale-rl-1' },
+      native_rl: { active: false, revoked_activation_id: 'stale-native-1', last_receipt: { seq: 1, handoff_reason: 'threats_cleared' } },
     });
     const tSticky = Date.now();
     const stickyRes = await client.callTool({ name: 'dst_task_status', arguments: { id: task.id, wait_ms: 180 } });
@@ -645,8 +645,7 @@ test('status tools wake early on AG sighting, combat/rl receipts, low HP, and sh
     setTimeout(() => tick({
       player: { ...baseObs.player, health: { current: 120 } },
       local_control: { revoked_owner_id: 'fresh-owner-2' },
-      combat_rl: { active: false, revoked_activation_id: 'stale-combat-1', last_receipt: { receipt_seq: 1, outcome: 'cleared' } },
-      rl_policy: { active: false, revoked_activation_id: 'stale-rl-1' },
+      native_rl: { active: false, revoked_activation_id: 'stale-native-1', last_receipt: { seq: 1, handoff_reason: 'threats_cleared' } },
     }), 60);
     const freshRevokeRes = await freshRevokeWait;
     assert.equal(freshRevokeRes.structuredContent.wake_reason, 'control_revoked');

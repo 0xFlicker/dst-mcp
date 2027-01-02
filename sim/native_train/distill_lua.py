@@ -243,7 +243,7 @@ def collect_trajectories(args: argparse.Namespace) -> int:
         pool_opts.setdefault("scenario_mix", list(stage_scenarios(shard_arg, "full")))
 
     configs = scenario_configs(
-        shard_arg, args.num_envs, args.seed, real_lua=True, pool_options=pool_opts, training=True,
+        shard_arg, args.num_envs, args.seed, real_lua=True, options=pool_opts, training=True,
     )
     out_dir = args.out_dir.resolve()
     out_dir.mkdir(parents=True, exist_ok=True)

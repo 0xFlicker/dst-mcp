@@ -92,11 +92,11 @@ test('standalone dst_log_decision and inline decisions write joined client-only 
       },
     });
     assert.ok(taskCall.structuredContent.decision_id);
-    // Simulate combat_rl ambush + handoff receipt during task
+    // Simulate native_rl ambush + handoff receipt during task
     const afterCombat = tick({
-      combat_rl: {
+      native_rl: {
         active: false,
-        last_receipt: { receipt_seq: 1, outcome: 'cleared', handoff_reason: 'threats_cleared', damage_taken: 10 },
+        last_receipt: { seq: 1, outcome: 'cleared', handoff_reason: 'threats_cleared', damage_taken: 10 },
       },
     });
     // Complete any dispatched move_to child action while inventory reaches 10 twigs
@@ -104,13 +104,14 @@ test('standalone dst_log_decision and inline decisions write joined client-only 
     tick({ inventory: { ...baseObs.inventory, counts: { ...baseObs.inventory.counts, twigs: 10 } } }, childResults);
     assert.equal(bridge.tasks.status(taskCall.structuredContent.id).status, 'succeeded');
 
-    // 4. Inline decision on dst_rl_policy (superseding cave guardOwner atomically) + rl_policy.last_receipt completion
+    // 4. Inline decision on dst_native_rl_mode (superseding cave guardOwner atomically) + native_rl.last_receipt completion
     assert.ok(bridge.guardOwner, 'completed cave task should leave passive guardOwner armed');
     const rlCall = await client.callTool({
-      name: 'dst_rl_policy',
+      name: 'dst_native_rl_mode',
       arguments: {
         active: true,
         backend: 'lua',
+        specialist: 'ag',
         decision: {
           goal: 'Defeat Ancient Guardian',
           alternatives: ['Back off and craft fresh hambat'],
@@ -125,13 +126,13 @@ test('standalone dst_log_decision and inline decisions write joined client-only 
     const actId = rlCall.structuredContent.activation_id;
     now += 4000;
     tick({
-      rl_policy: {
+      native_rl: {
         active: false,
         revoked_activation_id: actId,
-        last_receipt: { receipt_seq: 1, activation_id: actId, outcome: 'guardian_killed', reason: 'guardian_killed', elapsed_s: 4.0, hits_taken: 1, chest_id: '55' },
+        last_receipt: { seq: 2, activation_id: actId, outcome: 'guardian_killed', handoff_reason: 'guardian_killed', elapsed_s: 4.0, hits_taken: 1, chest_id: '55' },
       },
     });
-    assert.equal(bridge.rlPolicy.active, false);
+    assert.equal(bridge.nativeRlMode.active, false);
 
     // 5. Inline decision on dst_stop
     const stopCall = await client.callTool({
@@ -170,10 +171,10 @@ test('standalone dst_log_decision and inline decisions write joined client-only 
 
     const taskRow = rows.find(r => r.chosen?.tool === 'dst_task_start');
     assert.equal(taskRow.outcome.status, 'succeeded');
-    assert.ok(taskRow.outcome.interruptions.some(i => i.kind === 'combat_rl_handoff'));
+    assert.ok(taskRow.outcome.interruptions.some(i => i.kind === 'native_rl_handoff'));
     assert.ok(taskRow.outcome.control_changes.length >= 1);
 
-    const rlRow = rows.find(r => r.chosen?.tool === 'dst_rl_policy');
+    const rlRow = rows.find(r => r.chosen?.tool === 'dst_native_rl_mode');
     assert.equal(rlRow.outcome.status, 'succeeded');
     assert.equal(rlRow.outcome.receipt.outcome, 'guardian_killed');
     assert.equal(rlRow.outcome.receipt.chest_id, '55');

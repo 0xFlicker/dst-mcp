@@ -26,13 +26,14 @@ M.BOSS_REGISTRY = {
         prefab = "minotaur",
         display_name = "Miniboss Specialist",
         short_label = "MINIBOSS",
-        runtime_module = "scripts/dst_mcp/ag_lua_runtime.lua",
-        runtime_require = "dst_mcp/ag_lua_runtime",
-        runtime_global = "DST_MCP_AgLua",
-        weights_module = "scripts/dst_mcp/ag_lua_weights.lua",
-        weights_require = "dst_mcp/ag_lua_weights",
-        weights_global = "DST_MCP_AgLuaWeights",
-        engine_kind = "rl_policy",
+        runtime_module = "scripts/dst_mcp/native_rl_lua_runtime.lua",
+        runtime_require = "dst_mcp/native_rl_lua_runtime",
+        runtime_global = "DST_MCP_NativeRlLua",
+        weights_module = "scripts/dst_mcp/native_rl_ag_weights.lua",
+        weights_require = "dst_mcp/native_rl_ag_weights",
+        weights_global = "DST_MCP_NativeRlAgWeights",
+        specialist = "ag",
+        engine_kind = "native_rl",
         detect_radius = 32,
     },
 }
@@ -256,7 +257,6 @@ function M.new(G, hooks)
         for _, s in env.ipairs(targets) do
             if env.type(pkg) == "table" and env.type(pkg.loaded) == "table" and env.pcall and rs then
                 if s.weights_require then env.pcall(rs, pkg.loaded, s.weights_require, nil) end
-                if s.runtime_require then env.pcall(rs, pkg.loaded, s.runtime_require, nil) end
             end
             if rg and rs then
                 local scopes = {caller_env, MODULE_ENV, env.G}
@@ -265,9 +265,6 @@ function M.new(G, hooks)
                     if env.type(scope) == "table" then
                         if s.weights_global and rg(scope, s.weights_global) ~= nil then
                             env.pcall(rs, scope, s.weights_global, nil)
-                        end
-                        if s.runtime_global and rg(scope, s.runtime_global) ~= nil then
-                            env.pcall(rs, scope, s.runtime_global, nil)
                         end
                     end
                 end

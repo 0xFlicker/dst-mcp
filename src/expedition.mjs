@@ -465,8 +465,6 @@ export class Expedition {
         'watched_pois', 'obstacles', 'viewer_camera', 'controller', 'medallion_markers']),
       automation: {
         command: o.active_command?.verb,
-        combat: o.combat_rl?.active,
-        guardian: o.rl_policy?.active,
         native_rl: o.native_rl?.active,
         native_rl_risk: o.native_rl?.last_rl_policy
           ? {

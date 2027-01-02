@@ -12,7 +12,7 @@ const tiers = ['historical', 'train', 'validation', 'locked', 'live'];
 const verbs = new Set(('join select_character stop move_to follow_cave_edge harvest open_tumbleweed wormhole_travel work craft ' +
   'precraft equip unequip beard_transfer eat attack toss_torch ignite cave_travel drop_light drop_item cook_meatballs ' +
   'cook_meat cook_green_cap cook_blue_cap refuel_lantern feed_beefalo play_pan_flute loot_container ' +
-  'log_decision set_interests rl_policy').split(' '));
+  'log_decision set_interests native_rl').split(' '));
 const supplies = ('cutgrass twigs log flint rocks goldnugget pigskin meat cookedmeat lightbulb carrot berries cutlichen ' +
   'blue_cap blue_cap_cooked green_cap green_cap_cooked nightmarefuel wormlight wormlight_lesser mole molehat panflute ' +
   'minotaurhorn yellowstaff yellowamulet ruins_bat ruinshat armorruins thulecite').split(' ');
@@ -106,7 +106,7 @@ function seek(fd, size, from) {
 
 function activity(o, verb) {
   const p = o.player, c = o.local_control;
-  if (c?.passage?.defense_owns_movement || c?.encounter?.active || o.combat_rl?.active || o.rl_policy?.active) return 'defense';
+  if (c?.passage?.defense_owns_movement || c?.encounter?.active || o.native_rl?.active) return 'defense';
   if (verb) return 'command';
   if (p.busy || p.attacking || p.working) return 'busy';
   if (p.moving) return 'moving';
@@ -358,22 +358,20 @@ function summarize(rows, tier, replay, onIdle, onSample, { progressionState = nu
       expMetrics.decisions_dispatched++;
     } else if (r.event === 'interests_updated') {
       expMetrics.interests_updates++;
-    } else if (r.event === 'rl_policy') {
-      const active = r.rl_policy?.active === true;
+    } else if (r.event === 'native_rl_mode') {
+      const active = r.native_rl_mode?.active === true;
       if (active && !rlPolicyWasActive) {
         expMetrics.rl_policy_activations++;
-        markMilestone('ag_engaged', { day: lastDay, at: utc(t) });
+        if (r.native_rl_mode?.specialist === 'ag') markMilestone('ag_engaged', { day: lastDay, at: utc(t) });
       }
       rlPolicyWasActive = active;
-    } else if (r.event === 'rl_policy_handoff') {
+    } else if (r.event === 'native_rl_handoff') {
       rlPolicyWasActive = false;
-      const reason = r.receipt?.reason ?? r.receipt?.outcome;
+      expMetrics.combat_handoffs++;
+      const reason = r.receipt?.handoff_reason ?? r.receipt?.reason ?? r.receipt?.outcome;
       if (reason === 'guardian_killed' || reason === 'chest_spawned') {
         markMilestone('ag_killed', { day: lastDay, at: utc(t) });
       }
-      if (reason === 'overlap_threat') expMetrics.overlap_handoffs++;
-    } else if (r.event === 'combat_rl_handoff') {
-      expMetrics.combat_handoffs++;
     } else if (r.event === 'task_started') {
       task = true;
       const order = routeOrder(t, r.task?.goal);
@@ -485,12 +483,12 @@ function summarize(rows, tier, replay, onIdle, onSample, { progressionState = nu
         && (seenStructs.has('dropperweb') || Boolean(guardian) || Boolean(chest)))
         || Boolean(guardian) || Boolean(chest);
       if (inLabyrinth) markMilestone('labyrinth_accessed', { day: frame.day, at: utc(t), stock: expeditionStock(o) });
-      if (o.rl_policy?.active === true) {
+      if (o.native_rl?.active === true && (o.native_rl?.specialist === 'ag' || o.native_rl?.last_rl_policy?.specialist === 'ag')) {
         if (!rlPolicyWasActive) expMetrics.rl_policy_activations++;
         rlPolicyWasActive = true;
         markMilestone('ag_engaged', { day: frame.day, at: utc(t) });
       }
-      const rlReceiptReason = o.rl_policy?.last_receipt?.reason;
+      const rlReceiptReason = o.native_rl?.last_receipt?.handoff_reason;
       const deadGuardian = o.mobs?.some(m => m.prefab === 'minotaur' && m.dead === true);
       if (deadGuardian || chest || rlReceiptReason === 'guardian_killed' || rlReceiptReason === 'chest_spawned') {
         markMilestone('ag_killed', { day: frame.day, at: utc(t), stock: expeditionStock(o) });

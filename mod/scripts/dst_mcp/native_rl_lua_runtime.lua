@@ -11,7 +11,22 @@
 --   M.load_policy(spec, G)                   -> compiled `int8 RK` policy `{reset, step_tensors, info}`
 --   M.create_engine(specs_map, G, opts)      -> multi-specialist Overworld/Caves/AG engine `{reset, step_snapshot, info}`
 
-local G_DEFAULT = GLOBAL
+local G_DEFAULT = GLOBAL or _G
+local _RG = G_DEFAULT and G_DEFAULT.rawget
+local function _get_g(k)
+    if _RG and G_DEFAULT then return _RG(G_DEFAULT, k) end
+    return G_DEFAULT and G_DEFAULT[k] or nil
+end
+local type = _get_g("type")
+local pairs = _get_g("pairs")
+local ipairs = _get_g("ipairs")
+local tonumber = _get_g("tonumber")
+local tostring = _get_g("tostring")
+local error = _get_g("error")
+local pcall = _get_g("pcall")
+local math = _get_g("math")
+local table = _get_g("table")
+local string = _get_g("string")
 
 local M = {}
 M.SCHEMA = "dst_native_v1.2_lua_int8_v1"

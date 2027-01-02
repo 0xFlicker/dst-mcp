@@ -64,26 +64,21 @@ export class SurvivalTasks {
     const state = this.bridge.snapshot();
     if (!state.connected || state.lifecycle !== 'in_game') throw new Error('A survival task requires a connected, living player.');
     if (this.bridge.foreignOwner() || this.bridge.localSuspended()) throw new Error('The client owns an encounter or paused action; wait for clearance or use dst_stop.');
-    if (this.bridge.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before starting a survival task.');
-    if (this.bridge.combatMode?.active && !playId) throw new Error('Combat RL mode is active. Disarm it or use dst_stop before starting a survival task.');
     if (this.bridge.nativeRlMode?.active && !playId) throw new Error('Native RL mode is active. Disarm it or use dst_stop before starting a survival task.');
     if (this.active || this.bridge.active || this.bridge.pendingStop) throw new Error('Another action or task is active. Wait or use dst_stop first.');
     if (state.observation.observation_failed) throw new Error('Game observation failed; repair the mod before starting a task.');
     if (!playId) this.bridge.validateMobTargets(orders.mob_policy);
-    const combatBackend = orders.combat_backend ?? this.bridge.combatMode?.backend ?? 'lua';
-    const isNativeRl = combatBackend === 'native_lua' || combatBackend === 'native_cuda';
-    const isNeural = combatBackend === 'rl' || combatBackend === 'lua';
-    const taskOrders = (isNeural || isNativeRl) ? { ...orders, combat_backend: combatBackend } : orders;
+    const combatBackend = orders.combat_backend ?? this.bridge.nativeRlMode?.backend ?? 'lua';
+    const isNativeRl = combatBackend === 'lua' || combatBackend === 'http' || combatBackend === 'cuda';
+    const taskOrders = isNativeRl ? { ...orders, combat_backend: combatBackend } : orders;
     const job = {
       id: randomUUID(), goal, status: 'running', session: state.session, playId,
       created_at: this.bridge.clock(), deadline: timeoutSeconds == null ? null : this.bridge.clock() + timeoutSeconds * 1000,
       steps: 0, child: null, history: [], memory: createSurvivalMemory(state.observation, goal, this.navigation, taskOrders),
       reason: 'Waiting for the next fresh game observation.',
     };
-    if (isNeural && typeof this.bridge.armCombatBackend === 'function') {
-      this.bridge.armCombatBackend(combatBackend, { ambushArmed: true });
-    } else if (isNeural && this.bridge.combatMode) {
-      this.bridge.combatMode = { ...this.bridge.combatMode, backend: combatBackend, ambush_armed: true, hz: combatBackend === 'lua' ? 15 : 10 };
+    if (isNativeRl && typeof this.bridge.armNativeRlBackend === 'function') {
+      this.bridge.armNativeRlBackend(combatBackend, { ambushArmed: true });
     }
     this.jobs.set(job.id, job);
     this.active = job;
@@ -118,74 +113,6 @@ export class SurvivalTasks {
       b.cancelNative('Survival task stopped.');
     }
 
-  }
-
-  ingestCombatRlReceipt(receipt) {
-    if (!receipt || typeof receipt !== 'object') return;
-    const job = this.active;
-    if (!job) return;
-    const obs = this.bridge.observation ?? {};
-    const player = obs.player ?? {};
-    if (receipt.displaced_backpack_id && !job.memory.parked_backpack) {
-      const bid = String(receipt.displaced_backpack_id);
-      const ground = (obs.targets ?? []).find(t => t.prefab === 'backpack' && String(t.target_id) === bid);
-      job.memory.parked_backpack = {
-        target_id: bid,
-        x: ground?.x ?? player.x,
-        z: ground?.z ?? player.z,
-        has_food: (obs.inventory?.items ?? []).some(item => item.location === 'backpack' && item.can_eat),
-      };
-    }
-    const lights = Array.isArray(job.memory.placed_lights) ? [...job.memory.placed_lights] : [];
-    const addLight = entry => {
-      if (!entry || entry.target_id == null) return;
-      const id = String(entry.target_id);
-      const existing = lights.find(item => String(item.target_id) === id);
-      if (existing) {
-        if (entry.prefab && !existing.prefab) existing.prefab = entry.prefab;
-        if (Number.isFinite(entry.x) && Number.isFinite(entry.z)) { existing.x = entry.x; existing.z = entry.z; }
-        return;
-      }
-      lights.push({ target_id: id, ...(entry.prefab ? { prefab: entry.prefab } : {}), x: entry.x ?? player.x, z: entry.z ?? player.z });
-    };
-    if (Array.isArray(receipt.dropped_light)) {
-      for (const light of receipt.dropped_light) addLight(light);
-    }
-    if (receipt.ground_lantern_id) {
-      const gl = (obs.lights ?? []).find(l => String(l.target_id) === String(receipt.ground_lantern_id))
-        ?? (obs.targets ?? []).find(t => String(t.target_id) === String(receipt.ground_lantern_id));
-      addLight({ target_id: receipt.ground_lantern_id, prefab: 'lantern', x: gl?.x ?? player.x, z: gl?.z ?? player.z });
-    }
-    for (const tid of receipt.ground_torch_ids ?? []) {
-      const gt = (obs.lights ?? []).find(l => String(l.target_id) === String(tid));
-      addLight({ target_id: tid, x: gt?.x ?? player.x, z: gt?.z ?? player.z });
-    }
-    if (lights.length) job.memory.placed_lights = lights.slice(-4);
-    if (Array.isArray(receipt.dropped_gear) && receipt.dropped_gear.length) {
-      const existing = Array.isArray(job.memory.dropped_gear) ? [...job.memory.dropped_gear] : [];
-      for (const gear of receipt.dropped_gear) {
-        if (!gear || gear.target_id == null) continue;
-        const gid = String(gear.target_id);
-        if (gid === String(receipt.displaced_backpack_id)) continue;
-        if (!existing.some(e => String(e.target_id) === gid)) {
-          existing.push({ target_id: gid, prefab: gear.prefab, x: gear.x ?? player.x, z: gear.z ?? player.z });
-        }
-      }
-      job.memory.dropped_gear = existing.slice(-8);
-    }
-    if (Array.isArray(receipt.kills_observed) && receipt.kills_observed.length) {
-      job.memory.combat_rl_kills = [...(job.memory.combat_rl_kills ?? []), ...receipt.kills_observed].slice(-32);
-    }
-    if (Array.isArray(receipt.loot_collected) && receipt.loot_collected.length) {
-      job.memory.combat_rl_loot = [...(job.memory.combat_rl_loot ?? []), ...receipt.loot_collected].slice(-32);
-    }
-    if (Array.isArray(receipt.remaining_wanted_loot)) {
-      job.memory.remaining_wanted_loot = receipt.remaining_wanted_loot.slice(-16);
-    }
-    if (Array.isArray(receipt.crafts_performed) && receipt.crafts_performed.length) {
-      job.memory.combat_rl_crafts = [...(job.memory.combat_rl_crafts ?? []), ...receipt.crafts_performed].slice(-16);
-    }
-    this.bridge.trace({ event: 'task_combat_rl_receipt', task_id: job.id, receipt });
   }
 
   captureObservation() {
@@ -228,6 +155,44 @@ export class SurvivalTasks {
       job.wornBackpack = null;
       job.armorSwapChild = job.child;
     }
+  }
+
+  updateRiskAdvisor() {
+    const b = this.bridge;
+    const job = this.active;
+    if (!job || !b.nativeRlMode?.active || !b.observation.native_rl?.active || b.nativeRlMode.task_mode === 2) return false;
+    const advisor = evaluateNativeRiskAdvisor(b.observation, job.memory);
+    if (!advisor.evade) return false;
+    const exits = retreatExits(b.observation, job.memory);
+    const exitPt = exits[0];
+    let waypoint = exitPt && Number.isFinite(exitPt.x) && Number.isFinite(exitPt.z)
+      ? [exitPt.x, exitPt.z]
+      : null;
+    if (!waypoint && Number.isFinite(b.observation.player?.x) && Number.isFinite(b.observation.player?.z)) {
+      const nearest = [...(b.observation.threats ?? [])]
+        .filter(t => Number.isFinite(t.x) && Number.isFinite(t.z))
+        .sort((a, c) => (a.distance ?? 999) - (c.distance ?? 999))[0];
+      if (nearest) {
+        const dx = b.observation.player.x - nearest.x;
+        const dz = b.observation.player.z - nearest.z;
+        const len = Math.hypot(dx, dz) || 1;
+        waypoint = [b.observation.player.x + (dx / len) * 14, b.observation.player.z + (dz / len) * 14];
+      }
+    }
+    job.reason = advisor.reason;
+    job.emergency_retreat = true;
+    b.trace({ event: 'native_risk_advisor_evade', task_id: job.id, risk: advisor.risk, strikes: advisor.strikes, waypoint });
+    b.setNativeRlMode({
+      active: true,
+      backend: b.nativeRlMode.backend ?? 'lua',
+      specialist: b.nativeRlMode.specialist ?? 'auto',
+      task_mode: 'evade_escape',
+      waypoint,
+      target_ids: [],
+      expected_activation_id: b.nativeRlMode.activation_id,
+      _allowActiveTask: true,
+    });
+    return true;
   }
 
   update() {
@@ -330,42 +295,10 @@ export class SurvivalTasks {
         return;
       }
     }
-    if (b.nativeRlMode?.active && b.observation.native_rl?.active && b.nativeRlMode.task_mode !== 2) {
-      const advisor = evaluateNativeRiskAdvisor(b.observation, job.memory);
-      if (advisor.evade) {
-        const exits = retreatExits(b.observation, job.memory);
-        const exitPt = exits[0];
-        let waypoint = exitPt && Number.isFinite(exitPt.x) && Number.isFinite(exitPt.z)
-          ? [exitPt.x, exitPt.z]
-          : null;
-        if (!waypoint && Number.isFinite(b.observation.player?.x) && Number.isFinite(b.observation.player?.z)) {
-          const nearest = [...(b.observation.threats ?? [])]
-            .filter(t => Number.isFinite(t.x) && Number.isFinite(t.z))
-            .sort((a, c) => (a.distance ?? 999) - (c.distance ?? 999))[0];
-          if (nearest) {
-            const dx = b.observation.player.x - nearest.x;
-            const dz = b.observation.player.z - nearest.z;
-            const len = Math.hypot(dx, dz) || 1;
-            waypoint = [b.observation.player.x + (dx / len) * 14, b.observation.player.z + (dz / len) * 14];
-          }
-        }
-        job.reason = advisor.reason;
-        job.emergency_retreat = true;
-        b.trace({ event: 'native_risk_advisor_evade', task_id: job.id, risk: advisor.risk, strikes: advisor.strikes, waypoint });
-        b.setNativeRlMode({
-          active: true,
-          backend: b.nativeRlMode.backend ?? 'lua',
-          specialist: b.nativeRlMode.specialist ?? 'auto',
-          task_mode: 'evade_escape',
-          waypoint,
-          target_ids: [],
-          expected_activation_id: b.nativeRlMode.activation_id,
-        });
-        return;
-      }
-    }
-    const useNativeRl = job.memory.combat_backend === 'native_lua' || job.memory.combat_backend === 'native_cuda';
-    const useRl = job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua' || useNativeRl;
+    if (this.updateRiskAdvisor()) return;
+    if (b.nativeRlMode?.active) return;
+    const useNativeRl = ['lua', 'http', 'cuda'].includes(job.memory.combat_backend);
+    const useRl = useNativeRl;
     const avoidance = { ...b.observation, threats: (b.observation.threats ?? []).filter(threat => !isIdleFrog(threat) && !passageMobs.has(threat.prefab) && !manageableMobs.has(threat.prefab)
       && !(useRl && canRlEngageThreat(b.observation, threat))
       && !(caveScout && isRuinsThreat(threat))
@@ -448,7 +381,7 @@ export class SurvivalTasks {
             && !t.dead && t.approach?.reachable && t.distance <= 35);
           if (birds?.length) {
             const ready = planSurvival(b.observation, job.goal, job.memory);
-            if (['equip', 'attack'].includes(ready.command?.verb)
+            if ((['equip', 'attack'].includes(ready.command?.verb) || ready.native_rl_mode)
               && birds.some(t => String(t.target_id) === ready.combat_target)) {
               job.reason = 'Stop scouting to prepare for the visible tallbird.';
               b.cancelNative(job.reason);
@@ -575,38 +508,16 @@ export class SurvivalTasks {
     else if (useNativeRl && plan.native_rl_mode) {
       b.setNativeRlMode({
         active: true,
-        backend: plan.native_rl_mode.backend ?? (job.memory.combat_backend === 'native_lua' ? 'lua' : 'http'),
+        backend: plan.native_rl_mode.backend ?? (job.memory.combat_backend === 'lua' ? 'lua' : 'http'),
         specialist: plan.native_rl_mode.specialist ?? 'auto',
         task_mode: plan.native_rl_mode.task_mode ?? 'fight_clear',
         waypoint: plan.native_rl_mode.waypoint ?? null,
         target_ids: plan.native_rl_mode.target_ids ?? [],
-      });
-    } else if ((job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua') && plan.combat_mode && ['clear_hostiles', 'defend_only', 'evade_and_escape'].includes(plan.combat_mode.mode)
-      && plan.command?.verb !== 'attack') {
-      b.setCombatMode({
-        active: true,
-        combat_backend: job.memory.combat_backend,
-        mode: plan.combat_mode.mode,
-        target_ids: plan.combat_mode.target_ids,
-        flee_bearing: plan.combat_mode.flee_bearing,
-        ...(plan.combat_mode.loot_mode !== undefined ? { loot_mode: plan.combat_mode.loot_mode } : {}),
-        ...(plan.combat_mode.want_loot_urgent !== undefined ? { want_loot_urgent: plan.combat_mode.want_loot_urgent } : {}),
-        ...(plan.combat_mode.want_loot_optional !== undefined ? { want_loot_optional: plan.combat_mode.want_loot_optional } : {}),
-        ...(plan.combat_mode.max_hits_abort !== undefined ? { max_hits_abort: plan.combat_mode.max_hits_abort } : {}),
+        auto_disengage_when_clear: plan.native_rl_mode.auto_disengage_when_clear ?? true,
+        _allowActiveTask: true,
       });
     } else if (plan.command) {
-      const cmdArgs = ((job.memory.combat_backend === 'rl' || job.memory.combat_backend === 'lua') && plan.command.verb === 'attack' && plan.combat_mode)
-        ? {
-            ...plan.command.args,
-            mode: plan.combat_mode.mode,
-            ...(Array.isArray(plan.combat_mode.target_ids) ? { target_ids: plan.combat_mode.target_ids } : {}),
-            ...(plan.combat_mode.loot_mode !== undefined ? { loot_mode: plan.combat_mode.loot_mode } : {}),
-            ...(plan.combat_mode.want_loot_urgent !== undefined ? { want_loot_urgent: plan.combat_mode.want_loot_urgent } : {}),
-            ...(plan.combat_mode.want_loot_optional !== undefined ? { want_loot_optional: plan.combat_mode.want_loot_optional } : {}),
-            ...(plan.combat_mode.max_hits_abort !== undefined ? { max_hits_abort: plan.combat_mode.max_hits_abort } : {}),
-          }
-        : plan.command.args;
-      const action = b.command(plan.command.verb, cmdArgs, { taskId: job.id });
+      const action = b.command(plan.command.verb, plan.command.args, { taskId: job.id });
       const leg = job.memory.interrupted_walk;
       if (leg) {
         const preparing = plan.safety === 'light' || plan.safety === 'stow_light' || (plan.safety === 'food' && action.verb === 'eat');

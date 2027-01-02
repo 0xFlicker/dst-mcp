@@ -26,8 +26,7 @@ const CORE_SCRIPTS = [
   'control.lua',
   'catalog_data.lua',
   'ruins_actions.lua',
-  'ag_host.lua',
-  'combat_host.lua',
+  'native_rl_host.lua',
   'cooking.lua',
   'boss_router.lua',
   'ui_map_oracle.lua',
@@ -35,20 +34,19 @@ const CORE_SCRIPTS = [
 ];
 
 const MODEL_SCRIPTS = [
-  { file: 'combat_lua_runtime.lua', role: 'General Combat Neural Runtime (pure Lua 5.1.4)' },
-  { file: 'combat_surface_weights.lua', role: 'Surface Combat Quantized int8 Numeric Weights' },
-  { file: 'combat_caves_weights.lua', role: 'Caves Combat Quantized int8 Numeric Weights' },
-  { file: 'ag_lua_runtime.lua', role: 'Miniboss Specialist Neural Runtime (pure Lua 5.1.4)' },
-  { file: 'ag_lua_weights.lua', role: 'Miniboss Specialist Quantized int8 Numeric Weights' },
+  { file: 'native_rl_lua_runtime.lua', role: 'Unified Combat & Boss Neural Runtime (pure Lua 5.1.4)' },
+  { file: 'native_rl_overworld_weights.lua', role: 'Overworld Combat Quantized int8 Numeric Weights' },
+  { file: 'native_rl_caves_weights.lua', role: 'Caves Combat Quantized int8 Numeric Weights' },
+  { file: 'native_rl_ag_weights.lua', role: 'Miniboss Specialist Quantized int8 Numeric Weights' },
   { file: 'map_unet_client.lua', role: 'Map Oracle Coroutine-Sliced Runtime (pure Lua 5.1.4)' },
   { file: 'map_unet_surface.lua', role: 'Surface Map Oracle Quantized int8 Numeric Weights' },
   { file: 'map_unet_caves.lua', role: 'Caves Map Oracle Quantized int8 Numeric Weights' },
 ];
 
 const WEIGHT_FILES = new Set([
-  'combat_surface_weights.lua',
-  'combat_caves_weights.lua',
-  'ag_lua_weights.lua',
+  'native_rl_overworld_weights.lua',
+  'native_rl_caves_weights.lua',
+  'native_rl_ag_weights.lua',
   'map_unet_surface.lua',
   'map_unet_caves.lua',
 ]);
@@ -129,8 +127,8 @@ export async function auditWorkshopBundle(outDir) {
     /waiting for bridge/i,
     /MCP_BRIDGE_BEGIN|MCP_BRIDGE_END/,
   ];
-  const nonWeightPortForbidden = [/8766/, /8767/, /8768/, /8769/];
-  const weightPortForbidden = [/(?<![0-9.])876[6789](?![0-9])/];
+  const nonWeightPortForbidden = [/8766/, /8767/, /8768/, /8769/, /8771/];
+  const weightPortForbidden = [/(?<![0-9.])(876[6789]|8771)(?![0-9])/];
   const jargonForbidden = [/\b(15|10)\s*hz\b/i, /\bancient\s+guardian\b/i];
 
   let totalBytes = 0;

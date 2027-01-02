@@ -58,9 +58,9 @@ function M.bind(ctx)
     local lifecycle = ctx.lifecycle
     local report_error = ctx.report_error
     local stop_player = ctx.stop_player
+    local finish = ctx.finish
+    local get_active = ctx.get_active
     local native_rl = ctx.native_rl
-    local combat_rl = ctx.combat_rl
-    local rl_policy = ctx.rl_policy
     local catalog = ctx.catalog
     local http_post_act = ctx.http_post_act
     local http_url_valid = ctx.http_url_valid
@@ -1046,15 +1046,16 @@ function M.bind(ctx)
                     local _, ent_repair_dst = collect_repair_tags(ent)
 
                     local primary_action, secondary_action = nil, nil
+                    local pos_v = type(G.Vector3) == "function" and G.Vector3(ex, ey, ez) or {x = ex, y = ey, z = ez}
                     if picker and picker.GetLeftClickActions then
-                        local lacts = safe_call(picker.GetLeftClickActions, picker, G.Vector3(ex, ey, ez), ent)
+                        local lacts = safe_call(picker.GetLeftClickActions, picker, pos_v, ent)
                         if type(lacts) == "table" and lacts[1] and lacts[1].action and lacts[1].action.id then
                             local aid = lacts[1].action.id
                             if aid ~= "WALKTO" and aid ~= "LOOKAT" then primary_action = aid end
                         end
                     end
                     if picker and picker.GetRightClickActions then
-                        local racts = safe_call(picker.GetRightClickActions, picker, G.Vector3(ex, ey, ez), ent)
+                        local racts = safe_call(picker.GetRightClickActions, picker, pos_v, ent)
                         if type(racts) == "table" and racts[1] and racts[1].action and racts[1].action.id then
                             local aid = racts[1].action.id
                             if aid ~= "WALKTO" and aid ~= "LOOKAT" and aid ~= primary_action then
@@ -1299,6 +1300,7 @@ function M.bind(ctx)
                 local tx, _, tz = target.Transform:GetWorldPosition()
                 local cx, cz = clamp_click(px, pz, tx, tz)
                 local mod = (act_code == "ATTACK") and 2 or 0
+                if act_code == "ATTACK" then native_rl.pursuing_target = target end
                 -- Lag Comp OFF (`playercontroller.lua:4926`): pass `noforce = act_obj.canforce`
                 -- so server closes distance instead of forcing `ATTACK` in place (`lmb.forced = true`).
                 G.SendRPCToServer(G.RPC.LeftClick, act_obj.code, cx, cz, target, true, mod, act_obj.canforce, act_obj.mod_name, nil, false)
@@ -1423,7 +1425,13 @@ function M.bind(ctx)
     local function stop_native_rl(reason)
         local was_active = native_rl.active == true
         local had_motion = (tonumber(native_rl.last_move) or 0) ~= 0
+        local job_id = native_rl.job_id
         native_rl.active = false
+        native_rl.job_id = nil
+        native_rl.ambush_triggered = false
+        native_rl.auto_disengage_when_clear = false
+        native_rl.clear_since = nil
+        native_rl.pursuing_target = nil
         native_rl.gen = (native_rl.gen or 0) + 1
         native_rl.in_flight_seq = nil
         native_rl.inflight_count = 0
@@ -1436,7 +1444,16 @@ function M.bind(ctx)
             pcall(G.SendRPCToServer, G.RPC.StopWalking)
         end
         if was_active then
-            native_rl.last_receipt = build_receipt(reason)
+            local receipt = build_receipt(reason)
+            native_rl.last_receipt = receipt
+            if job_id and type(finish) == "function" then
+                local cur_act = type(get_active) == "function" and get_active() or nil
+                if cur_act and cur_act.id == job_id then
+                    local ok_r = (reason == "threats_cleared" or reason == "targets_defeated")
+                    local st = ok_r and "succeeded" or (reason == "revoked" or reason == "stopped_by_agent" or reason == "interrupted_by_planner" or reason == "cancelled") and "cancelled" or "failed"
+                    pcall(finish, job_id, st, receipt, ok_r and nil or tostring(reason))
+                end
+            end
         end
     end
 
@@ -1450,13 +1467,63 @@ function M.bind(ctx)
             native_rl.revoked_activation_id = native_rl.activation_id
             native_rl.revoked_reason = msg
         end
+        native_rl.ambush_armed = false
         stop_native_rl("revoked")
+    end
+
+    -- Zero-cheat Passive Guard detector: scans visible client-replicated mobs targeting
+    -- Wilson within 16u (or sudden HP loss while armed) and starts local `native_rl` defense.
+    local function has_visible_aggro_threat(player, radius)
+        if not (player and player:IsValid() and player.Transform and G.TheSim and G.TheSim.FindEntities) then
+            return false, nil
+        end
+        local px, _, pz = player.Transform:GetWorldPosition()
+        local ents = safe_call(G.TheSim.FindEntities, G.TheSim, px, 0, pz, radius or 16.0) or {}
+        for _, ent in ipairs(ents) do
+            if is_client_visible_entity(player, ent) and not has_tag(ent, "isdead") and not has_tag(ent, "corpse")
+                and not has_tag(ent, "player") and not has_tag(ent, "companion") and not has_tag(ent, "ally") then
+                local mc = ent.replica and ent.replica.combat
+                if mc and mc.GetTarget and safe_call(mc.GetTarget, mc) == player then
+                    return true, ent
+                end
+            end
+        end
+        return false, nil
+    end
+
+    function native_rl.check_ambush()
+        if not native_rl.ambush_armed or native_rl.active then return false end
+        if lifecycle() ~= "in_game" then return false end
+        local player = G.ThePlayer
+        if not (player and player:IsValid() and is_lag_comp_confirmed_off(player)) then return false end
+        local t = now()
+        if native_rl._ambush_next_check and t < native_rl._ambush_next_check then return false end
+        native_rl._ambush_next_check = t + 0.15
+        local threatened, threat_ent = has_visible_aggro_threat(player, 16.0)
+        if not threatened then return false end
+        local is_boss = threat_ent and threat_ent.prefab == "minotaur"
+        native_rl.sync({
+            active = true,
+            backend = native_rl.backend or "lua",
+            specialist = is_boss and "ag" or "auto",
+            task_mode = is_boss and 4 or 0,
+            target_ids = is_boss and threat_ent.GUID and { tostring(threat_ent.GUID) } or {},
+            hz = native_rl.hz or 10,
+            auto_disengage_when_clear = true,
+            activation_id = "nrl-guard-" .. tostring(math.floor(t * 1000)),
+        })
+        if native_rl.active then
+            native_rl.ambush_triggered = true
+            return true
+        end
+        return false
     end
 
     function native_rl.snapshot()
         local t_total, t_alive, t_dead, t_dead_ids = update_target_status()
         return {
             active = native_rl.active == true,
+            ambush_armed = native_rl.ambush_armed == true,
             backend = native_rl.backend or "lua",
             specialist = native_rl.last_rl_policy and native_rl.last_rl_policy.specialist or native_rl.specialist,
             url = native_rl.url,
@@ -1544,8 +1611,25 @@ function M.bind(ctx)
         end
     end
 
+    local function is_ui_paused()
+        if type(G.IsPaused) == "function" then
+            local ok_p, p = pcall(G.IsPaused)
+            if ok_p and p == true then return true end
+        end
+        local fe = G.TheFrontEnd
+        if fe and type(fe.GetActiveScreen) == "function" then
+            local ok_s, scr = pcall(fe.GetActiveScreen, fe)
+            local sname = ok_s and type(scr) == "table" and scr.name or nil
+            if type(sname) == "string" and (sname == "PauseScreen" or sname == "ServerPauseScreen" or sname == "PlayerStatusScreen" or sname == "OptionsScreen") then
+                return true
+            end
+        end
+        return false
+    end
+
     local function tick()
         if not native_rl.active then return end
+        if is_ui_paused() then return end
         local lc = lifecycle()
         if lc ~= "in_game" then
             stop_native_rl(lc == "ghost" and "player_dead" or ("lifecycle_" .. tostring(lc)))
@@ -1568,6 +1652,19 @@ function M.bind(ctx)
         end
 
         local t = now()
+        if native_rl.auto_disengage_when_clear == true then
+            local threatened = has_visible_aggro_threat(G.ThePlayer, 18.0)
+            local t_total, t_alive = update_target_status()
+            if not threatened and (t_total == 0 or t_alive == 0) then
+                native_rl.clear_since = native_rl.clear_since or t
+                if (t - native_rl.clear_since) >= 2.5 then
+                    stop_native_rl("threats_cleared")
+                    return
+                end
+            else
+                native_rl.clear_since = nil
+            end
+        end
         local req_seq = native_rl.req_seq or 0
 
         -- Pure-Lua synchronous zero-HTTP inference backend (standalone Workshop & local Lua fallback).
@@ -1603,6 +1700,7 @@ function M.bind(ctx)
             if native_rl.last_send_at and (t - native_rl.last_send_at) < 1.5 then
                 return
             end
+            native_rl.cuda_server_ready = false
             native_rl.last_error = "policy HTTP request timed out; disarming activation"
             stop_native_rl("http_timeout")
             return
@@ -1655,6 +1753,7 @@ function M.bind(ctx)
             end
             if not success or code ~= 200 or type(body) ~= "string" then
                 native_rl.fail_streak = (native_rl.fail_streak or 0) + 1
+                native_rl.cuda_server_ready = false
                 native_rl.last_error = "policy HTTP " .. tostring(code)
                 return
             end
@@ -1674,6 +1773,9 @@ function M.bind(ctx)
         if type(cfg) ~= "table" then return end
         local want_active = cfg.active == true
         local act_id = type(cfg.activation_id) == "string" and cfg.activation_id or nil
+        if cfg.ambush_armed ~= nil then
+            native_rl.ambush_armed = cfg.ambush_armed == true
+        end
         if not want_active then
             if native_rl.active then stop_native_rl("disarmed_by_bridge") end
             return
@@ -1739,15 +1841,16 @@ function M.bind(ctx)
             end
         end
 
-        -- Disarm any competing legacy RL host cleanly before taking control.
-        if combat_rl and combat_rl.active and combat_rl.stop then pcall(combat_rl.stop, "handoff_to_native_rl") end
-        if rl_policy and rl_policy.active and rl_policy.stop then pcall(rl_policy.stop, "handoff_to_native_rl") end
         if stop_player then pcall(stop_player) end
 
         stop_native_rl("rearmed")
         native_rl.active = true
+        native_rl.job_id = type(cfg.job_id) == "string" and cfg.job_id or nil
         native_rl.backend = backend
         native_rl.specialist = type(cfg.specialist) == "string" and cfg.specialist or nil
+        native_rl.auto_disengage_when_clear = cfg.auto_disengage_when_clear == true
+        native_rl.clear_since = nil
+        native_rl.pursuing_target = nil
         native_rl.url = url
         native_rl.hz = clamp(tonumber(cfg.hz) or 10, 5, 20)
         native_rl.task_mode = tonumber(cfg.task_mode) or 3
@@ -1792,6 +1895,35 @@ function M.bind(ctx)
                     report_error("native_rl tick failed: " .. tostring(err_t))
                 end
             end)
+        end
+    end
+
+    function native_rl.start_for_job(job, target, args)
+        local is_ag = target and target.prefab == "minotaur"
+        local req_backend = (args and (args.backend == "http" or args.backend == "cuda")) and "http"
+            or (args and args.backend == "lua" and "lua")
+            or native_rl.backend or "lua"
+        local port = args and tonumber(args.port) or nil
+        local url = nil
+        if req_backend == "http" then
+            url = (args and type(args.url) == "string" and http_url_valid and http_url_valid(args.url)) and args.url
+                or (type(native_rl_default_url) == "function" and native_rl_default_url(port) or nil)
+        end
+        native_rl.sync({
+            active = true,
+            job_id = job.id,
+            backend = req_backend,
+            url = url,
+            specialist = (args and type(args.specialist) == "string") and args.specialist or (is_ag and "ag" or "auto"),
+            task_mode = 4,
+            target_ids = target and target.GUID and { tostring(target.GUID) } or {},
+            hz = args and tonumber(args.hz) or 10,
+            timeout_seconds = is_ag and 960 or 180,
+            auto_disengage_when_clear = true,
+            activation_id = "job-" .. tostring(job.id),
+        })
+        if not native_rl.active then
+            error(native_rl.last_error or "native_rl failed to start for attack job")
         end
     end
 

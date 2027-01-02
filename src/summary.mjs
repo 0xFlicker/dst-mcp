@@ -521,35 +521,6 @@ function summarizeWatchedRecipes(recipeNames, obs) {
   return out.slice(0, 12);
 }
 
-function summarizeCombatReceipt(rec) {
-  if (!rec || typeof rec !== 'object') return null;
-  return {
-    receipt_seq: rec.receipt_seq,
-    outcome: rec.outcome,
-    reason: rec.handoff_reason ?? rec.end_reason ?? rec.reason ?? null,
-    ...(Number.isFinite(rec.damage_taken) ? { dmg: rec.damage_taken } : {}),
-    ...(Number.isFinite(rec.hits_taken) ? { hits: rec.hits_taken } : {}),
-    ...(Array.isArray(rec.kills_observed) && rec.kills_observed.length ? { kills: rec.kills_observed.map(k => k.prefab ?? k) } : {}),
-    ...(rec.displaced_backpack_id ? { displaced_backpack_id: String(rec.displaced_backpack_id) } : {}),
-    ...(Array.isArray(rec.dropped_light) && rec.dropped_light.length ? { dropped_light: rec.dropped_light.length } : {}),
-    ...(rec.ground_lantern_id ? { ground_lantern_id: String(rec.ground_lantern_id) } : {}),
-  };
-}
-
-function summarizeRlReceipt(rec) {
-  if (!rec || typeof rec !== 'object') return null;
-  return {
-    receipt_seq: rec.receipt_seq,
-    outcome: rec.outcome,
-    reason: rec.reason ?? null,
-    ...(Number.isFinite(rec.elapsed_s) ? { elapsed_s: round1(rec.elapsed_s) } : {}),
-    ...(Number.isFinite(rec.hits_taken) ? { hits: rec.hits_taken } : {}),
-    ...(Number.isFinite(rec.damage_taken) ? { dmg: rec.damage_taken } : {}),
-    ...(rec.chest_id != null ? { chest_id: String(rec.chest_id) } : {}),
-    ...(rec.overlap_prefab ? { overlap: rec.overlap_prefab } : {}),
-  };
-}
-
 export function summarizeSnapshot(bridge, snapshot, { rawLogs = 0 } = {}) {
   const obs = snapshot.observation ?? {};
   const player = obs.player ?? null;
@@ -647,19 +618,17 @@ export function summarizeSnapshot(bridge, snapshot, { rawLogs = 0 } = {}) {
     summary.light = summarizeLights(obs, origin);
     summary.inv = summarizeInventory(obs.inventory);
 
-    const rlReceipt = summarizeRlReceipt(obs.rl_policy?.last_receipt ?? snapshot.last_rl_policy_receipt);
-    const combatReceipt = summarizeCombatReceipt(obs.combat_rl?.last_receipt ?? snapshot.last_combat_rl_receipt);
+    const nativeReceipt = obs.native_rl?.last_receipt ?? snapshot.last_native_rl_receipt ?? null;
     const nrlPol = obs.native_rl?.last_rl_policy;
     summary.combat = {
-      active: Boolean(snapshot.combat_mode?.active || obs.combat_rl?.active || snapshot.native_rl_mode?.active || obs.native_rl?.active),
-      backend: snapshot.native_rl_mode?.active ? (snapshot.native_rl_mode.backend ?? 'lua') : (snapshot.combat_mode?.backend ?? 'lua'),
-      mode: snapshot.combat_mode?.mode ?? 'defend_only',
-      ambush: Boolean(snapshot.combat_mode?.ambush_armed || obs.combat_rl?.ambush_armed),
+      active: Boolean(snapshot.native_rl_mode?.active || obs.native_rl?.active),
+      backend: obs.native_rl?.backend ?? snapshot.native_rl_mode?.backend ?? 'lua',
+      ambush: Boolean(snapshot.native_rl_mode?.ambush_armed || obs.native_rl?.ambush_armed),
       native_rl: {
         active: Boolean(snapshot.native_rl_mode?.active || obs.native_rl?.active),
-        backend: obs.native_rl?.backend ?? snapshot.native_rl_mode?.backend ?? 'http',
+        backend: obs.native_rl?.backend ?? snapshot.native_rl_mode?.backend ?? 'lua',
         specialist: obs.native_rl?.specialist ?? snapshot.native_rl_mode?.specialist ?? 'auto',
-        task_mode: obs.native_rl?.task_mode ?? snapshot.native_rl_mode?.task_mode ?? 3,
+        task_mode: obs.native_rl?.task_mode ?? snapshot.native_rl_mode?.task_mode ?? 0,
         ...(nrlPol ? {
           risk: {
             p_win: nrlPol.p_win,
@@ -667,13 +636,8 @@ export function summarizeSnapshot(bridge, snapshot, { rawLogs = 0 } = {}) {
             expected_dmg_5s: nrlPol.expected_dmg_5s,
           },
         } : {}),
+        ...(nativeReceipt ? { last_receipt: nativeReceipt } : {}),
       },
-      rl_policy: {
-        active: Boolean(snapshot.rl_policy?.active || obs.rl_policy?.active),
-        backend: snapshot.rl_policy?.backend ?? 'lua',
-        ...(rlReceipt ? { last_receipt: rlReceipt } : {}),
-      },
-      ...(combatReceipt ? { last_receipt: combatReceipt } : {}),
       ...(obs.local_control?.revoked_reason ? { revoked: obs.local_control.revoked_reason } : {}),
     };
 

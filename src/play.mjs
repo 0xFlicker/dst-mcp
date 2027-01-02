@@ -172,14 +172,12 @@ export class PlaySessions {
     if (!state.connected) throw new Error('Open the authenticated DST client before arming play.');
     if (!['frontend', 'character_select', 'in_game'].includes(state.lifecycle)) throw new Error('Arm play from the authenticated menu, character selection, or a living world.');
     if (b.foreignOwner() || b.localSuspended()) throw new Error('The client still owns an encounter; wait for clearance or use dst_stop.');
-    if (b.rlPolicy?.active) throw new Error('RL policy is active. Disarm it or use dst_stop before arming automatic play.');
-    if (b.combatMode?.active) throw new Error('Combat RL mode is active. Disarm it or use dst_stop before arming automatic play.');
     if (b.nativeRlMode?.active) throw new Error('Native RL mode is active. Disarm it or use dst_stop before arming automatic play.');
     if (this.active || b.tasks.active || b.active || b.pendingStop) throw new Error('Another play session, task, action, or stop is active. Use dst_stop before taking over.');
     if (state.observation.observation_failed) throw new Error('A valid client observation is required before arming play.');
     b.validateMobTargets(orders.mob_policy);
     const requested = shopping_list?.map((goal, index) => ({ id: `${index + 1}_${goal.recipe ?? goal.product ?? goal.type}`, goal })) ?? autumnMilestones;
-    const combatBackend = orders.combat_backend ?? ((b.combatMode?.backend === 'rl' || b.combatMode?.backend === 'lua') ? b.combatMode.backend : 'lua');
+    const combatBackend = orders.combat_backend ?? (['lua', 'http', 'cuda'].includes(b.nativeRlMode?.backend) ? b.nativeRlMode.backend : 'lua');
     const supplies = {
       ...collectionOrders(requested.some(m => m.goal.recipe === 'researchlab2')
         ? { ...orders, sources: { pighouse: true, ...orders.sources }, standing_orders: { log: 4, ...orders.standing_orders } }
@@ -301,9 +299,8 @@ export class PlaySessions {
       job.phase = 'playing';
       job.readyAt = b.clock();
       job.password = undefined;
-      if ((job.orders?.combat_backend === 'rl' || job.orders?.combat_backend === 'lua')) {
-        if (typeof b.armCombatBackend === 'function') b.armCombatBackend(job.orders.combat_backend, { ambushArmed: true });
-        else if (b.combatMode) b.combatMode = { ...b.combatMode, backend: job.orders.combat_backend, ambush_armed: true, hz: job.orders.combat_backend === 'lua' ? 15 : 10 };
+      if (['lua', 'http', 'cuda'].includes(job.orders?.combat_backend)) {
+        if (typeof b.armNativeRlBackend === 'function') b.armNativeRlBackend(job.orders.combat_backend, { ambushArmed: true });
       }
     }
     if (o.player?.controls_enabled !== true || o.player?.busy) return;

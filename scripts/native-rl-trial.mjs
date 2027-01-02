@@ -252,6 +252,8 @@ export function parseArgs(argv) {
   const opts = {
     suite: 'overworld',
     scenarios: [],
+    backend: 'http',
+    specialist: null,
     checkpoint: null,
     expectedSha256: null,
     policyUrl: null,
@@ -272,6 +274,8 @@ export function parseArgs(argv) {
     };
     if (arg === '--suite') opts.suite = next();
     else if (arg === '--scenario') opts.scenarios.push(...next().split(',').map(s => s.trim()).filter(Boolean));
+    else if (arg === '--backend') opts.backend = next().trim().toLowerCase();
+    else if (arg === '--specialist') opts.specialist = next().trim().toLowerCase();
     else if (arg === '--checkpoint') opts.checkpoint = resolve(next());
     else if (arg === '--expected-sha256') opts.expectedSha256 = next().trim();
     else if (arg === '--policy-url') opts.policyUrl = next().replace(/\/+$/, '');
@@ -768,30 +772,21 @@ GLOBAL = {
 
 local native_rl = {}
 local demo_rec = { active = false, run_id = nil, source = "bot", hz = 20, seq = 0, buffer = {}, rpcs = {}, ghost_frames = 0 }
-local combat_rl = { active = false }
-local rl_policy = { active = false }
 local host = assert(load(HOST_SRC, "@native_rl_host.lua"))()
 host.bind({
   G = GLOBAL, session = "mock-s1", now = now, lifecycle = function() return "in_game" end,
   report_error = function(e) error("report_error: " .. tostring(e)) end,
   stop_player = function() end,
-  native_rl = native_rl, combat_rl = combat_rl, rl_policy = rl_policy,
+  native_rl = native_rl,
   http_url_valid = function(u) return type(u) == "string" and u:find("^http://127%.0%.0%.1:%d+/act$") ~= nil end,
-  http_default_url = function(p) return "http://127.0.0.1:" .. tostring(p) .. "/act" end,
+  native_rl_default_url = function(p) return "http://127.0.0.1:" .. tostring(p or 8771) .. "/act" end,
   http_post_act = function(url, payload, cb) GLOBAL.TheSim:QueryServer(url, cb, "POST", payload) end,
 })
 assert(load(RECORDER_SRC, "@recorder.lua"))()
-local function build_arena_frame(lc, rpcs, seq)
-  return {
-    t = sim_t, sim_t = sim_t, seq = seq, lc = lc,
-    p = { x = px, z = pz, hp = 150, hp_max = 150, hunger = 140, sanity = 190, in_light = true, rot_deg = 0 },
-    actors = { { id = "999", prefab = "spider", x = 4.5, z = -1.0, anim = "atk", frame = 5 } },
-    rpcs = rpcs,
-  }
-end
-DST_MCP_Recorder(demo_rec, combat_rl, "mock-s1", now, function(v) return math.floor(v * 100 + 0.5) / 100 end,
-  function() return "in_game" end, function() end, build_arena_frame,
-  function(e) error("recorder_error: " .. tostring(e)) end, rl_policy, nil, native_rl)
+DST_MCP_Recorder(demo_rec, "mock-s1", now, function() return "in_game" end,
+  function() return { items = {}, counts = {}, equipped = {} } end,
+  function() return nil end, { combat_species = {} },
+  function(e) error("recorder_error: " .. tostring(e)) end, nil, native_rl)
 
 MOCK_ARM = function(url, act_id, mode, run_id)
   demo_rec.sync({ active = true, run_id = run_id, source = "bot", hz = 20, schema = "arena" })
@@ -1021,6 +1016,8 @@ end
 export async function executeLiveTrialCase({
   callTool,
   scenario,
+  backend = 'http',
+  specialist = null,
   policyBase,
   policyPort,
   hz = 10,
@@ -1029,12 +1026,12 @@ export async function executeLiveTrialCase({
   viewerBin = DEFAULT_VIEWER_BIN,
   stamp,
   pollIntervalMs = 500,
-  resetPolicy = async (body = {}) => fetchJson(`${policyBase}/reset`, { method: 'POST', body }),
+  resetPolicy = async (body = {}) => (policyBase ? fetchJson(`${policyBase}/reset`, { method: 'POST', body }) : null),
 }) {
   const obs0 = await callTool('dst_observe', { raw: true });
   const { targetIds, encounterTargetIds } = verifyLiveScenarioPreconditions(obs0, scenario);
 
-  const runId = `nrl_${scenario.name}_${stamp}`.slice(0, 80);
+  const runId = `nrl_${backend}_${scenario.name}_${stamp}`.slice(0, 80);
   let demoArmed = false;
   let armed = null;
   let lastObs = obs0;
@@ -1046,19 +1043,22 @@ export async function executeLiveTrialCase({
   const startedAt = Date.now();
 
   let disarmError = null;
-  await resetPolicy({});
+  if (backend !== 'lua') await resetPolicy({});
   try {
     await callTool('dst_demo_record', { active: true, run_id: runId, source: 'bot', hz: 20, schema: 'arena' });
     demoArmed = true;
-    armed = await callTool('dst_native_rl_mode', {
+    const armArgs = {
       active: true,
-      port: policyPort,
+      backend,
       hz,
       task_mode: scenario.task_mode,
       target_ids: targetIds.length > 0 ? targetIds : encounterTargetIds,
       timeout_seconds: timeoutSec,
       expected_session: obs0.session,
-    });
+    };
+    if (backend !== 'lua') armArgs.port = policyPort;
+    if (specialist) armArgs.specialist = specialist;
+    armed = await callTool('dst_native_rl_mode', armArgs);
 
     while (Date.now() - startedAt < (timeoutSec + 5) * 1000) {
       await new Promise(r => setTimeout(r, pollIntervalMs));
@@ -1246,43 +1246,51 @@ export async function runLiveTrialSuite(opts) {
     };
 
     for (const sc of scenarios) {
+      const useLua = opts.backend === 'lua';
       const requiredCheckpoint = opts.checkpoint ?? sc.defaultCheckpoint;
-      let policyBase = opts.policyUrl;
+      let policyBase = useLua ? null : opts.policyUrl;
       let health = null;
 
-      if (policyBase) {
-        health = await waitForPolicyHealth(policyBase, 5000);
-        verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256);
-      } else {
-        const wantedKey = `${resolve(requiredCheckpoint)}::${sc.shard}`;
-        if (!spawnedSrv || activeKey !== wantedKey) {
-          if (spawnedSrv) {
-            await spawnedSrv.stop();
-            spawnedSrv = null;
-            activeKey = null;
+      if (!useLua) {
+        if (policyBase) {
+          health = await waitForPolicyHealth(policyBase, 5000);
+          verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256);
+        } else {
+          const wantedKey = `${resolve(requiredCheckpoint)}::${sc.shard}`;
+          if (!spawnedSrv || activeKey !== wantedKey) {
+            if (spawnedSrv) {
+              await spawnedSrv.stop();
+              spawnedSrv = null;
+              activeKey = null;
+            }
+            spawnedSrv = await spawnPolicyServer({
+              python: opts.python,
+              checkpoint: requiredCheckpoint,
+              shard: sc.shard,
+              telemetryDir: join(outDir, 'serve-telemetry'),
+            });
+            activeKey = wantedKey;
           }
-          spawnedSrv = await spawnPolicyServer({
-            python: opts.python,
-            checkpoint: requiredCheckpoint,
-            shard: sc.shard,
-            telemetryDir: join(outDir, 'serve-telemetry'),
-          });
-          activeKey = wantedKey;
+          policyBase = spawnedSrv.baseUrl;
+          health = spawnedSrv.health;
+          verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256);
         }
-        policyBase = spawnedSrv.baseUrl;
-        health = spawnedSrv.health;
-        verifyPolicyHealthForScenario(health, sc, requiredCheckpoint, opts.expectedSha256);
       }
 
-      checkpointsUsed[sc.name] = {
-        checkpoint: health.checkpoint,
-        checkpoint_sha256: health.checkpoint_sha256,
-        shard: health.shard,
-      };
-      const policyPort = Number(new URL(policyBase).port || 8771);
+      checkpointsUsed[sc.name] = useLua
+        ? { backend: 'lua', specialist: opts.specialist ?? (sc.suite === 'ancient_guardian' ? 'ag' : sc.shard), shard: sc.shard }
+        : {
+          backend: opts.backend,
+          checkpoint: health.checkpoint,
+          checkpoint_sha256: health.checkpoint_sha256,
+          shard: health.shard,
+        };
+      const policyPort = policyBase ? Number(new URL(policyBase).port || 8771) : undefined;
       const trial = await executeLiveTrialCase({
         callTool,
         scenario: sc,
+        backend: opts.backend,
+        specialist: opts.specialist ?? (sc.suite === 'ancient_guardian' ? 'ag' : null),
         policyBase,
         policyPort,
         hz: opts.hz,
@@ -1293,8 +1301,9 @@ export async function runLiveTrialSuite(opts) {
       });
       trials.push({
         ...trial,
-        checkpoint: health.checkpoint,
-        checkpoint_sha256: health.checkpoint_sha256,
+        backend: opts.backend,
+        checkpoint: health?.checkpoint ?? 'pure_lua_distilled',
+        checkpoint_sha256: health?.checkpoint_sha256 ?? null,
       });
     }
 

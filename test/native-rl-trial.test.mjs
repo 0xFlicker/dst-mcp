@@ -1191,16 +1191,16 @@ test('dst_native_rl_mode dual-backend (lua/cuda), specialist routing, survival h
       { target_id: '201', prefab: 'spider_warrior', x: 5, z: 0, distance: 5, attackable: true, hostile: true, targeting_player: true, attacking: false },
     ],
   });
-  const spMem = createSurvivalMemory(spiderObs, { type: 'gather', product: 'log', count: 4 }, undefined, { combat_backend: 'native_cuda' });
+  const spMem = createSurvivalMemory(spiderObs, { type: 'gather', product: 'log', count: 4 }, undefined, { combat_backend: 'cuda' });
   const spPlan = planSurvival(spiderObs, { type: 'gather', product: 'log', count: 4 }, spMem);
-  assert.ok(spPlan.native_rl_mode, `Expected native_rl_mode for engaging spider_warrior under native_cuda, got: ${JSON.stringify(spPlan)}`);
+  assert.ok(spPlan.native_rl_mode, `Expected native_rl_mode for engaging spider_warrior under cuda, got: ${JSON.stringify(spPlan)}`);
   assert.equal(spPlan.native_rl_mode.backend, 'http');
   assert.equal(spPlan.native_rl_mode.specialist, 'auto');
   assert.ok(['defend_only', 'fight_clear', 'target_mobs'].includes(spPlan.native_rl_mode.task_mode));
 
-  const luaMem = createSurvivalMemory(spiderObs, { type: 'gather', product: 'log', count: 4 }, undefined, { combat_backend: 'native_lua' });
+  const luaMem = createSurvivalMemory(spiderObs, { type: 'gather', product: 'log', count: 4 }, undefined, { combat_backend: 'lua' });
   const luaPlan = planSurvival(spiderObs, { type: 'gather', product: 'log', count: 4 }, luaMem);
-  assert.ok(luaPlan.native_rl_mode, `Expected native_rl_mode under native_lua, got: ${JSON.stringify(luaPlan)}`);
+  assert.ok(luaPlan.native_rl_mode, `Expected native_rl_mode under lua, got: ${JSON.stringify(luaPlan)}`);
   assert.equal(luaPlan.native_rl_mode.backend, 'lua');
   assert.equal(luaPlan.native_rl_mode.specialist, 'auto');
   assert.ok(['defend_only', 'fight_clear', 'target_mobs'].includes(luaPlan.native_rl_mode.task_mode));
@@ -1219,10 +1219,10 @@ test('dst_native_rl_mode dual-backend (lua/cuda), specialist routing, survival h
   assert.equal(trig.strikes, 2);
 
   // 6. Live SurvivalTasks feedback loop pivots active native_rl FightClear -> EvadeEscape while keeping activation_id
-  const task = bridge.tasks.start({ type: 'gather', product: 'log', count: 4 }, 60, { combat_backend: 'native_lua' });
+  const task = bridge.tasks.start({ type: 'gather', product: 'log', count: 4 }, 60, { combat_backend: 'lua' });
   assert.equal(task.status, 'running');
   // Manually arm native_rl as if planSurvival handed off to FightClear
-  const fightArm = bridge.setNativeRlMode({ active: true, backend: 'lua', specialist: 'auto', task_mode: 'fight_clear', target_ids: ['201'] });
+  const fightArm = bridge.setNativeRlMode({ active: true, backend: 'lua', specialist: 'auto', task_mode: 'fight_clear', target_ids: ['201'], _allowActiveTask: true });
   now += 200;
   bridge.exchange({
     session: 'sess-nrl', sequence: 2, lifecycle: 'in_game',
